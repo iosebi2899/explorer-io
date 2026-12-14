@@ -170,6 +170,7 @@ pub struct ExplorerApp {
     pub quicklook: crate::quicklook::QuickLook,
     pub palette: crate::palette::Palette,
     pub tools: crate::tools::Tools,
+    pub settings_ui: crate::settings_ui::SettingsUi,
     /// Dual pane: the id of the tab shown in the other pane, and its side.
     pub other: Option<u64>,
     pub other_left: bool,
@@ -222,6 +223,7 @@ impl ExplorerApp {
             quicklook: Default::default(),
             palette: Default::default(),
             tools: Default::default(),
+            settings_ui: Default::default(),
             other: None,
             other_left: false,
             settings,
@@ -433,6 +435,9 @@ impl ExplorerApp {
             }
             if i.consume_key(cmd_shift, Key::P) || i.consume_key(Modifiers::NONE, Key::F1) {
                 later.push(ExplorerApp::toggle_palette);
+            }
+            if i.consume_key(cmd, Key::Comma) {
+                later.push(ExplorerApp::open_settings);
             }
             if i.consume_key(cmd, Key::Backslash) {
                 later.push(ExplorerApp::toggle_split);
@@ -739,6 +744,7 @@ impl eframe::App for ExplorerApp {
         self.archive_windows(ctx);
         crate::quicklook::show(self, ctx);
         self.hash_window(ctx);
+        self.settings_window(ctx);
         crate::palette::show(self, ctx);
 
         if let Some(b) = &mut self.batch {

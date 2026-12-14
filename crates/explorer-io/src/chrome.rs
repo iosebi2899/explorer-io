@@ -440,6 +440,11 @@ pub fn command_bar(app: &mut ExplorerApp, ctx: &egui::Context) {
                 ui.checkbox(&mut app.settings.show_extensions, "File name extensions");
                 ui.add(egui::Checkbox::new(&mut app.settings.show_preview, "Preview pane"))
                     .on_hover_text("Alt+P");
+                ui.separator();
+                if ui.button("Settings…   Ctrl+,").clicked() {
+                    ui.close_menu();
+                    app.open_settings();
+                }
             });
             ui.toggle_value(&mut app.settings.show_preview, glyph::icon(glyph::PREVIEW, 14.0))
                 .on_hover_text("Preview pane (Alt+P)");

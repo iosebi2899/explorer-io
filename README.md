@@ -32,6 +32,7 @@ Requires Rust (stable, MSVC) and the Visual Studio C++ Build Tools.
 | Ctrl+Shift+P / F1 | Command palette: fuzzy-find any command, place, or item in this folder |
 | Ctrl+\ | Dual pane on/off; Tab switches panes; Shift+F5 / Shift+F6 copy / move the selection to the other pane |
 | Ctrl+Shift+S | Calculate folder sizes (selected folders, or all here); they show and sort in the Size column |
+| Ctrl+, | Settings: view options, start-up, Win+E and folder integration, install / uninstall |
 | Ctrl+Shift+H | File hashes: CRC32, MD5, SHA-1, SHA-256, with a "compare with" box |
 | Alt+P | Preview pane (images, videos, PDFs via shell thumbnails, text files, archive and folder summaries) |
 | Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+N | New tab, close tab, next tab, new window |
@@ -57,3 +58,22 @@ Requires Rust (stable, MSVC) and the Visual Studio C++ Build Tools.
 - Not supported: creating or modifying RAR (proprietary format), self-extracting archives, recovery records.
 
 Settings and the open tabs are saved to `%APPDATA%\explorer-io\settings.json`.
+
+## Install and Windows integration
+
+Build and install for your user account (no administrator rights):
+
+```powershell
+.\scripts\install.ps1
+```
+
+This builds a release exe and runs `explorer-io.exe --install`, which copies it to
+`%LOCALAPPDATA%\Programs\explorer-io`, adds a Start menu shortcut, an Apps & features entry and an
+App Paths entry (so Win+R `explorer-io` works). Settings (Ctrl+,) then offers:
+
+- **Win+E opens explorer-io**: the per-user Win+E override under `HKCU\Software\Classes\CLSID\{52205fd8-…}`.
+- **Open folders in explorer-io**: an "Open in explorer-io" verb on folders and drives, made the default.
+
+Both change only your user account, switch off in Settings, and are removed by uninstalling
+(Settings > Uninstall, Apps & features, or `explorer-io.exe --uninstall`). Your settings file in
+`%APPDATA%\explorer-io` is kept. explorer-io understands Explorer's `/select,<file>` and `/e,<folder>` arguments.

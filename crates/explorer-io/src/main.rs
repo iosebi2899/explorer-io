@@ -7,6 +7,7 @@ mod chrome;
 mod fonts;
 mod glyph;
 mod icons;
+mod install;
 mod nav;
 mod preview;
 mod palette;
@@ -14,6 +15,7 @@ mod quicklook;
 mod tools;
 mod rename;
 mod settings;
+mod settings_ui;
 mod tab;
 mod theme;
 mod views;
@@ -22,8 +24,14 @@ mod watch;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
-    // `explorer-io <path>` opens that folder, like `explorer.exe <path>`.
-    let start: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `explorer-io --install` / `--uninstall` run without a window.
+    if install::handle_cli(args.first().map(String::as_str)) {
+        return Ok(());
+    }
+    // `explorer-io <path>` opens that folder, like `explorer.exe <path>`
+    // (also `/select,<file>` and `/e,<folder>`).
+    let start: Option<PathBuf> = install::start_path(&args);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

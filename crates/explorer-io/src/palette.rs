@@ -81,6 +81,7 @@ fn commands() -> Vec<CmdDef> {
                 a.actions.push(Action::Properties(p));
             }
         })),
+        ("Settings", "Ctrl+,", glyph::EYE, Cmd(|a| a.open_settings())),
         ("Quick Look", "Space", glyph::PREVIEW, Cmd(|a| a.quicklook.toggle())),
         ("Toggle preview pane", "Alt+P", glyph::PREVIEW, Cmd(|a| a.settings.show_preview = !a.settings.show_preview)),
         ("Toggle dual pane", "Ctrl+\\", glyph::VIEW_ICONS, Cmd(|a| a.toggle_split())),

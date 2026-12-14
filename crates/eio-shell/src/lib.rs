@@ -9,6 +9,7 @@ pub mod hook;
 pub mod menu;
 pub mod ops;
 mod pidl;
+pub mod setup;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -549,5 +550,13 @@ pub fn resolve_shortcut(path: &Path) -> Option<PathBuf> {
         link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
         let s = from_wide(&buf);
         (!s.is_empty()).then(|| PathBuf::from(s))
+    }
+}
+
+/// A plain information message box (used before the main window exists).
+pub fn message_box(title: &str, text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONINFORMATION);
     }
 }
