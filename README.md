@@ -2,6 +2,16 @@
 
 A fast Windows file explorer written in Rust (egui + windows-rs).
 
+## Download
+
+Get **explorer-io-setup.exe** from the [latest release](https://github.com/iosebi2899/explorer-io/releases/latest)
+and open it. It installs for your account only, with no administrator prompt, and can also make Win+E and
+folders open in explorer-io (both off unless you tick them). Windows 10 or 11, 64-bit.
+
+The setup isn't code-signed yet, so Windows may show "Windows protected your PC". Click **More info**, then
+**Run anyway**. After that, explorer-io updates itself from Settings > Updates. Remove it from Windows
+Settings > Apps, or from explorer-io's own Settings.
+
 ## Build and run
 
 ```powershell
@@ -87,11 +97,15 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-The Release workflow builds `explorer-io.exe` on GitHub and publishes it with its checksum.
+The Release workflow builds `explorer-io.exe` and the setup on GitHub and publishes them with their
+checksums. The setup comes from [installer/explorer-io.iss](installer/explorer-io.iss) (Inno Setup 6): it
+copies the exe and runs `explorer-io.exe --install --silent`, adding `--win-e` / `--open-folders` for the
+boxes ticked, so the app's own uninstaller removes everything. CI builds the setup on every pull request
+and attaches it to the run.
 
 ## Install and Windows integration
 
-Build and install for your user account (no administrator rights):
+To install from source instead, build and install for your user account (no administrator rights):
 
 ```powershell
 .\scripts\install.ps1

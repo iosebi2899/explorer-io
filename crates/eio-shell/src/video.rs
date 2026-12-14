@@ -570,6 +570,12 @@ mod tests {
             return;
         };
         wait(&player, |p| p.duration().is_some());
+        // Machines without a sound device (CI servers) can't open an audio
+        // output: MF_E_TOPO_SINK_ACTIVATES_UNSUPPORTED (0xC00D36FA).
+        if player.error().is_some_and(|e| e.contains("0xC00D36FA")) {
+            eprintln!("skipped: no audio output device");
+            return;
+        }
         assert_eq!(player.error(), None);
         let d = player.duration().expect("duration");
         assert!(d > Duration::ZERO, "duration {d:?}");

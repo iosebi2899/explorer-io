@@ -204,11 +204,31 @@ pub fn set_open_folders(on: bool) -> Result<(), String> {
 
 /// Command-line handling before the window opens. Returns true if the
 /// process should exit (it was an install/uninstall run).
-pub fn handle_cli(arg: Option<&str>) -> bool {
-    let (title, text) = match arg {
-        Some("--install") => match install() {
+///
+/// `--install` takes optional switches, used by the setup program:
+/// `--silent` (no message box), `--win-e` (Win+E opens explorer-io) and
+/// `--open-folders` (folders open in explorer-io).
+pub fn handle_cli(args: &[String]) -> bool {
+    let has = |flag: &str| args.iter().skip(1).any(|a| a.eq_ignore_ascii_case(flag));
+    let silent = has("--silent");
+    let (title, text) = match args.first().map(String::as_str) {
+        Some("--install") => match install().and_then(|exe| {
+            if has("--win-e") {
+                set_win_e(true)?;
+            }
+            if has("--open-folders") {
+                set_open_folders(true)?;
+            }
+            Ok(exe)
+        }) {
             Ok(exe) => ("explorer-io installed", format!("explorer-io is installed in\n{}\n\nFind it in the Start menu. Turn on Win+E in Settings (Ctrl+,).", exe.display())),
-            Err(e) => ("explorer-io", format!("Install failed.\n{e}")),
+            Err(e) => {
+                if silent {
+                    eprintln!("Install failed: {e}");
+                    std::process::exit(1);
+                }
+                ("explorer-io", format!("Install failed.\n{e}"))
+            }
         },
         Some("--uninstall") => match uninstall() {
             Ok(()) => ("explorer-io removed", "explorer-io has been uninstalled. Win+E and folders open in File Explorer again.".to_string()),
@@ -216,7 +236,9 @@ pub fn handle_cli(arg: Option<&str>) -> bool {
         },
         _ => return false,
     };
-    eio_shell::message_box(title, &text);
+    if !silent {
+        eio_shell::message_box(title, &text);
+    }
     true
 }
 

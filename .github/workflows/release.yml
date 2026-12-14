@@ -1,15 +1,21 @@
-# Push a version tag (for example v0.2.0) to build explorer-io.exe and
-# publish it as a GitHub release. The in-app updater (Settings > Updates)
-# downloads `explorer-io.exe` from the latest release and checks it against
-# `explorer-io.exe.sha256`.
+# Push a version tag (for example v0.2.0) to build explorer-io and publish it
+# as a GitHub release with two downloads:
+#
+# - explorer-io-setup.exe: the setup program for people installing it.
+# - explorer-io.exe (+ .sha256): the program itself. The in-app updater
+#   (Settings > Updates) downloads it and checks it against the .sha256 file.
 #
 #   1. Set `version` in the root Cargo.toml (e.g. 0.2.0) and commit it.
 #   2. git tag v0.2.0 && git push origin v0.2.0
+#
+# Run it by hand (Actions > Release > Run workflow) to build the setup without
+# publishing anything: it's attached to the run as an artifact.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -22,24 +28,62 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Check the tag matches the version in Cargo.toml
+      - name: Read the version
+        id: version
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ("v$v" -ne $env:TAG) { throw "Tag $env:TAG doesn't match Cargo.toml version $v" }
+          if ($env:TAG -and "v$v" -ne $env:TAG) { throw "Tag $env:TAG doesn't match Cargo.toml version $v" }
+          "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Build
         run: cargo build --release -p explorer-io
 
+      - name: Build the setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "Can't install Inno Setup" }
+          }
+          & $iscc "/DAppVersion=${{ steps.version.outputs.version }}" installer\explorer-io.iss
+          if ($LASTEXITCODE -ne 0) { throw "Setup build failed" }
+
+      - name: Collect the files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/explorer-io.exe dist/explorer-io.exe
+          Copy-Item target/installer/explorer-io-setup.exe dist/explorer-io-setup.exe
+          Push-Location dist
+          foreach ($f in "explorer-io.exe", "explorer-io-setup.exe") {
+            $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            "$hash  $f" | Out-File -Encoding ascii -NoNewline "$f.sha256"
+          }
+          Pop-Location
+
+      - name: Attach the files to this run
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: explorer-io-${{ steps.version.outputs.version }}
+          path: dist/*
+
       - name: Publish the release
+        if: github.ref_type == 'tag'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          Copy-Item target/release/explorer-io.exe explorer-io.exe
-          $hash = (Get-FileHash explorer-io.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  explorer-io.exe" | Out-File -Encoding ascii -NoNewline explorer-io.exe.sha256
-          gh release create $env:TAG explorer-io.exe explorer-io.exe.sha256 --title "explorer-io $env:TAG" --generate-notes
+          $notes = @"
+          **Installing:** download **explorer-io-setup.exe** below and open it. Windows may say it "protected your PC" because the setup isn't signed: click **More info**, then **Run anyway**.
+
+          Already installed? explorer-io updates itself from Settings > Updates.
+          "@
+          $notes | Out-File -Encoding utf8 notes.md
+          gh release create $env:TAG dist/explorer-io-setup.exe dist/explorer-io.exe dist/explorer-io.exe.sha256 dist/explorer-io-setup.exe.sha256 `
+            --title "explorer-io $env:TAG" --notes-file notes.md --generate-notes

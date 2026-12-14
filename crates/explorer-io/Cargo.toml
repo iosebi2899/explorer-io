@@ -28,3 +28,6 @@ md-5 = "0.11"
 sha1 = "0.11"
 sha2 = "0.11"
 ureq = "2"
+
+[build-dependencies]
+winresource = "0.1"

@@ -32,7 +32,7 @@ use std::path::PathBuf;
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `explorer-io --install` / `--uninstall` run without a window.
-    if install::handle_cli(args.first().map(String::as_str)) {
+    if install::handle_cli(&args) {
         return Ok(());
     }
     // `explorer-io <path>` opens that folder, like `explorer.exe <path>`
@@ -48,7 +48,10 @@ fn main() -> eframe::Result<()> {
             .with_title("explorer-io")
             .with_inner_size([1240.0, 780.0])
             .with_min_inner_size([640.0, 400.0])
-            .with_decorations(false),
+            .with_decorations(false)
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/explorer-io.png")).unwrap_or_default(),
+            )),
         ..Default::default()
     };
 
