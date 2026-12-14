@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "eio-archive"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bzip2",
  "flate2",
@@ -1196,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "eio-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eio-shell",
  "serde",
@@ -1204,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "eio-share"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.2.17",
  "qrcode",
@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "eio-shell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "windows 0.58.0",
@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "eio-vault"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1339,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "crc32fast",

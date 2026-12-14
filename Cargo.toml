@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/eio-shell", "crates/eio-core", "crates/explorer-io", "crates/eio-archive", "crates/eio-vault", "crates/eio-share"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
