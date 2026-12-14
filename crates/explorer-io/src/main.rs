@@ -23,6 +23,7 @@ mod settings;
 mod settings_ui;
 mod tab;
 mod theme;
+mod update;
 mod views;
 mod watch;
 
@@ -37,6 +38,10 @@ fn main() -> eframe::Result<()> {
     // `explorer-io <path>` opens that folder, like `explorer.exe <path>`
     // (also `/select,<file>` and `/e,<folder>`).
     let start: Option<PathBuf> = install::start_path(&args);
+    // Remove what the last update left behind, and keep Apps & features
+    // showing the version that is actually installed.
+    update::cleanup();
+    install::refresh_version();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

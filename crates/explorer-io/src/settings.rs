@@ -25,6 +25,10 @@ pub struct Settings {
     pub search_subfolders: bool,
     /// Downloads: "Sort into categories" is on.
     pub organize_downloads: bool,
+    /// Look for a new version on GitHub once a day.
+    pub check_updates: bool,
+    /// When updates were last checked (seconds since 1970).
+    pub last_update_check: u64,
 }
 
 impl Default for Settings {
@@ -43,6 +47,8 @@ impl Default for Settings {
             preview_width: 300.0,
             search_subfolders: true,
             organize_downloads: false,
+            check_updates: true,
+            last_update_check: 0,
         }
     }
 }

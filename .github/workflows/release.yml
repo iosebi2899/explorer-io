@@ -1,0 +1,45 @@
+# Push a version tag (for example v0.2.0) to build explorer-io.exe and
+# publish it as a GitHub release. The in-app updater (Settings > Updates)
+# downloads `explorer-io.exe` from the latest release and checks it against
+# `explorer-io.exe.sha256`.
+#
+#   1. Set `version` in the root Cargo.toml (e.g. 0.2.0) and commit it.
+#   2. git tag v0.2.0 && git push origin v0.2.0
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check the tag matches the version in Cargo.toml
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne $env:TAG) { throw "Tag $env:TAG doesn't match Cargo.toml version $v" }
+
+      - name: Build
+        run: cargo build --release -p explorer-io
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          Copy-Item target/release/explorer-io.exe explorer-io.exe
+          $hash = (Get-FileHash explorer-io.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  explorer-io.exe" | Out-File -Encoding ascii -NoNewline explorer-io.exe.sha256
+          gh release create $env:TAG explorer-io.exe explorer-io.exe.sha256 --title "explorer-io $env:TAG" --generate-notes

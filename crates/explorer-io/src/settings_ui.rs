@@ -88,6 +88,8 @@ impl ExplorerApp {
                                         ui.vertical(|ui| {
                                             ui.set_width(col_w);
                                             self.settings_left(ui);
+                                            ui.add_space(20.0);
+                                            self.settings_updates(ui);
                                         });
                                         ui.vertical(|ui| {
                                             ui.set_width(col_w);
@@ -96,6 +98,8 @@ impl ExplorerApp {
                                     });
                                 } else {
                                     self.settings_left(ui);
+                                    ui.add_space(20.0);
+                                    self.settings_updates(ui);
                                     ui.add_space(20.0);
                                     quit |= self.settings_right(ui);
                                 }
@@ -157,6 +161,100 @@ impl ExplorerApp {
                 theme::switch(ui, &mut s.restore_session);
             });
         });
+    }
+
+    /// Updates from GitHub releases.
+    fn settings_updates(&mut self, ui: &mut egui::Ui) {
+        use crate::update::{self, fmt_version, Stage};
+        section(ui, "Updates");
+        let stage = self.updater.stage();
+        let target = update::update_target();
+        let mut check = false;
+        let mut install = false;
+        let mut cancel = false;
+        let mut restart = false;
+        card(ui, |ui| {
+            let current = format!("This is version {}.", fmt_version(update::current_version()));
+            let (title, sub): (String, String) = match &stage {
+                Stage::Idle => ("Check for updates".into(), current),
+                Stage::Checking => ("Checking GitHub…".into(), current),
+                Stage::UpToDate => ("explorer-io is up to date".into(), current),
+                Stage::NoReleases => ("No releases published yet".into(), current),
+                Stage::Available(r) => (format!("Version {} is available", fmt_version(r.version)), current),
+                Stage::Downloading { done, total } => (
+                    "Downloading the update…".into(),
+                    format!("{} of {}", eio_core::format_size(*done), eio_core::format_size(*total)),
+                ),
+                Stage::Installed { version, .. } => (format!("Version {} is installed", fmt_version(*version)), "Restart explorer-io to start using it.".into()),
+                Stage::Failed(e) => ("The update didn't work".into(), e.clone()),
+            };
+            row(ui, &title, Some(&sub), None, true, |ui| match &stage {
+                Stage::Checking => {
+                    ui.spinner();
+                }
+                Stage::Available(_) => {
+                    let can = target.is_some();
+                    if ui.add_enabled(can, egui::Button::new(RichText::new("Download and install").color(theme::ON_ACCENT).strong()).fill(theme::ACCENT).min_size(vec2(0.0, 32.0))).clicked() {
+                        install = true;
+                    }
+                }
+                Stage::Downloading { .. } => {
+                    if theme::secondary_button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                }
+                Stage::Installed { .. } => {
+                    if theme::primary_button(ui, "Restart now").clicked() {
+                        restart = true;
+                    }
+                }
+                _ => {
+                    if theme::secondary_button(ui, "Check now").clicked() {
+                        check = true;
+                    }
+                }
+            });
+            if let Stage::Downloading { done, total } = &stage {
+                Frame::none().inner_margin(Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
+                    let f = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(f).desired_height(6.0).fill(theme::ACCENT));
+                });
+            }
+            if let Stage::Available(r) = &stage {
+                Frame::none().inner_margin(Margin::symmetric(14.0, 8.0)).show(ui, |ui| {
+                    if !r.notes.is_empty() {
+                        let notes: String = r.notes.lines().take(8).collect::<Vec<_>>().join("\n");
+                        ui.add(egui::Label::new(RichText::new(notes).size(12.0).color(theme::TEXT_DIM)).wrap());
+                        ui.add_space(4.0);
+                    }
+                    ui.hyperlink_to(RichText::new("What's new on GitHub").size(12.0), &r.page);
+                    if target.is_none() {
+                        ui.label(RichText::new("Install explorer-io first (Settings › Install), then update it here.").size(12.0).color(theme::WARN));
+                    } else if !install::running_installed() {
+                        ui.label(RichText::new("This is a development copy: the update goes to the installed copy.").size(12.0).color(theme::TEXT_DIM));
+                    }
+                });
+                let r = ui.min_rect();
+                ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, theme::BORDER));
+            }
+            let s = &mut self.settings;
+            row(ui, "Check automatically", Some("Once a day, from github.com/iosebi2899/explorer-io"), None, false, |ui| {
+                theme::switch(ui, &mut s.check_updates);
+            });
+        });
+        if check {
+            self.check_for_updates(false);
+        }
+        if install {
+            self.install_update();
+        }
+        if cancel {
+            self.updater.cancel();
+        }
+        if restart {
+            let ctx = ui.ctx().clone();
+            self.restart_after_update(&ctx);
+        }
     }
 
     /// Windows integration and Install. Returns true to quit (uninstalled the running copy).

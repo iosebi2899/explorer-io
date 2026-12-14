@@ -175,6 +175,7 @@ pub struct ExplorerApp {
     pub media: crate::media::Media,
     pub vault: crate::vault_ui::VaultUi,
     pub phone: crate::phone::PhoneShare,
+    pub updater: crate::update::Updater,
     pub palette: crate::palette::Palette,
     pub tools: crate::tools::Tools,
     pub settings_ui: crate::settings_ui::SettingsUi,
@@ -231,6 +232,7 @@ impl ExplorerApp {
             media: Default::default(),
             vault: Default::default(),
             phone: Default::default(),
+            updater: Default::default(),
             palette: Default::default(),
             tools: Default::default(),
             settings_ui: Default::default(),
@@ -343,7 +345,7 @@ impl ExplorerApp {
         self.toasts.push(Toast { text: text.into(), until, error });
     }
 
-    fn save_session(&mut self) {
+    pub(crate) fn save_session(&mut self) {
         self.settings.session_tabs = self.tabs.iter().map(|t| t.loc.clone()).collect();
         self.settings.session_active = self.active;
         self.settings.save();
@@ -728,6 +730,7 @@ impl eframe::App for ExplorerApp {
         self.poll_jobs();
         self.poll_tools();
         self.organize_tick(ctx);
+        self.update_tick();
         let show_hidden = self.settings.show_hidden;
         for idx in [Some(self.active), self.other_index()].into_iter().flatten() {
             let t = &mut self.tabs[idx];

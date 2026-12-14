@@ -72,6 +72,23 @@ Requires Rust (stable, MSVC) and the Visual Studio C++ Build Tools.
 
 Settings and the open tabs are saved to `%APPDATA%\explorer-io\settings.json`.
 
+## Updates and releases
+
+Settings > Updates checks [GitHub releases](https://github.com/iosebi2899/explorer-io/releases)
+(automatically once a day, or with "Check now"). "Download and install" fetches `explorer-io.exe` from the
+latest release, verifies it against the release's `explorer-io.exe.sha256`, and swaps it in for the installed
+copy (the old exe is kept as `explorer-io.old.exe` until the next start). "Restart now" opens the new version
+with your tabs.
+
+To publish a release, bump `version` in the root `Cargo.toml`, commit, then push a matching tag:
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The Release workflow builds `explorer-io.exe` on GitHub and publishes it with its checksum.
+
 ## Install and Windows integration
 
 Build and install for your user account (no administrator rights):

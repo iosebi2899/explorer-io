@@ -79,6 +79,14 @@ fn err(what: &str, e: impl std::fmt::Display) -> String {
     format!("{what}: {e}")
 }
 
+/// When the installed copy runs, make Apps & features show its version
+/// (it changes when the app updates itself).
+pub fn refresh_version() {
+    if running_installed() && reg_get_string(UNINSTALL_KEY, Some("DisplayVersion")).as_deref() != Some(env!("CARGO_PKG_VERSION")) {
+        let _ = reg_set_string(UNINSTALL_KEY, Some("DisplayVersion"), env!("CARGO_PKG_VERSION"));
+    }
+}
+
 /// Install (or update) this exe for the current user; returns the installed path.
 pub fn install() -> Result<PathBuf, String> {
     let dir = install_dir();
