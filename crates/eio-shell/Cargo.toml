@@ -1,0 +1,10 @@
+[package]
+name = "eio-shell"
+description = "Safe wrappers over the Windows shell APIs used by explorer-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+windows.workspace = true
+anyhow.workspace = true

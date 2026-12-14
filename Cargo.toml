@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = ["crates/eio-shell", "crates/eio-core", "crates/explorer-io"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+eio-shell = { path = "crates/eio-shell" }
+eio-core = { path = "crates/eio-core" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+eframe = "0.29"
+egui = "0.29"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Time",
+    "Win32_Globalization",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Keep dependencies optimised even in debug builds so the UI stays smooth.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

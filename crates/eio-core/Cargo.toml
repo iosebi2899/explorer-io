@@ -1,0 +1,10 @@
+[package]
+name = "eio-core"
+description = "File system model for explorer-io: listing, sorting, locations, formatting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eio-shell.workspace = true
+serde.workspace = true
