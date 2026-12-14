@@ -205,7 +205,7 @@ fn item_interact(ui: &Ui, tab: &mut Tab, i: usize, resp: &Response, vc: &mut Vie
         let m = ui.input(|inp| inp.modifiers);
         tab.click(i, m);
     }
-    if resp.double_clicked() {
+    if theme::double_click(ui, resp, &path) {
         vc.actions.push(Action::Open(path.clone(), is_dir));
     }
     if resp.middle_clicked() && is_dir {
@@ -658,7 +658,7 @@ fn tile_actions(ui: &Ui, resp: &Response, path: &std::path::Path, actions: &mut 
         let p = path.to_path_buf();
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("pc_sel"), p));
     }
-    if resp.double_clicked() {
+    if theme::double_click(ui, resp, path) {
         actions.push(Action::Navigate(loc.clone()));
     }
     if resp.middle_clicked() {

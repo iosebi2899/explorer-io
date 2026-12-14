@@ -63,7 +63,7 @@ pub fn show(app: &mut ExplorerApp, ctx: &egui::Context) {
 
     let screen = ctx.screen_rect();
     // Dim everything behind; a click there closes.
-    let dim = egui::Area::new(Id::new("ql_dim")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+    let dim = egui::Area::new(Id::new("ql_dim")).order(Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
         let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
         ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(170));
         resp
@@ -98,7 +98,7 @@ pub fn show(app: &mut ExplorerApp, ctx: &egui::Context) {
                 ui.separator();
                 let body = ui.available_rect_before_wrap();
                 let p = &app.quicklook.loader;
-                if is_media && app.media.show(ui, app.hwnd, source.as_deref().unwrap_or(&path), body, true) {
+                if is_media && app.media.show(ui, source.as_deref().unwrap_or(&path), body, true) {
                     // Playing.
                 } else if let Some(text) = &p.text {
                     ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {

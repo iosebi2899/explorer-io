@@ -115,7 +115,7 @@ fn folder_node(app: &mut ExplorerApp, ui: &mut Ui, section: u8, depth: usize, la
     let is_current = current.path() == Some(path);
     let r = row(app, ui, depth, label, g, tint, expanded, !known_empty, is_current);
 
-    if r.arrow.clicked() || r.resp.double_clicked() {
+    if r.arrow.clicked() || theme::double_click(ui, &r.resp, &key) {
         if expanded {
             app.nav.expanded.remove(&key);
         } else {
@@ -188,7 +188,7 @@ fn archive_node(app: &mut ExplorerApp, ui: &mut Ui, section: u8, depth: usize, l
     let is_current = *current == here;
     let (g, tint) = if inner.is_empty() { (glyph::ARCHIVE, theme::FOLDER) } else { (glyph::FOLDER_FILL, theme::FOLDER) };
     let r = row(app, ui, depth, label, g, tint, expanded, true, is_current);
-    if r.arrow.clicked() || r.resp.double_clicked() {
+    if r.arrow.clicked() || theme::double_click(ui, &r.resp, &key) {
         if expanded {
             app.nav.expanded.remove(&key);
         } else {
@@ -219,7 +219,7 @@ fn this_pc_node(app: &mut ExplorerApp, ui: &mut Ui, current: &Location) {
     let collapsed = app.nav.expanded.contains(&key);
     let is_current = *current == Location::ThisPc;
     let r = row(app, ui, 0, "This PC", glyph::PC, theme::ACCENT, !collapsed, true, is_current);
-    if r.arrow.clicked() || r.resp.double_clicked() {
+    if r.arrow.clicked() || theme::double_click(ui, &r.resp, &key) {
         if collapsed {
             app.nav.expanded.remove(&key);
         } else {

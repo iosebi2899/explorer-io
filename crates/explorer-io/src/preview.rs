@@ -229,7 +229,7 @@ pub fn pane(app: &mut ExplorerApp, ctx: &egui::Context) {
             let playing = is_media && !app.quicklook.open && {
                 let h = (avail * 9.0 / 16.0).clamp(120.0, 420.0) + 46.0;
                 let (rect, _) = ui.allocate_exact_size(vec2(avail, h), Sense::hover());
-                app.media.show(ui, app.hwnd, source.as_deref().unwrap_or(&path), rect, false)
+                app.media.show(ui, source.as_deref().unwrap_or(&path), rect, false)
             };
             let p = &app.preview;
             if playing {

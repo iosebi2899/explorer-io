@@ -1,14 +1,15 @@
 //! Playable video and audio for Quick Look and the preview pane.
 //!
-//! Media Foundation draws the video into a child window placed over the
-//! egui rect; play/pause, the seek bar, time and volume are drawn by egui
-//! underneath it. One player exists at a time; a frame that doesn't draw
-//! it drops it, which stops playback.
+//! Media Foundation's Media Engine decodes on the GPU and hands over each
+//! picture scaled to the size it is shown at; it is drawn as an egui
+//! texture, with play/pause, the seek bar, time and volume underneath.
+//! One player exists at a time; a frame that doesn't draw it drops it,
+//! which stops playback.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Color32, ColorImage, FontId, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui};
 use eio_shell::video::VideoPlayer;
 
 use crate::{glyph, theme};
@@ -27,11 +28,13 @@ pub struct Media {
     pub muted: bool,
     /// Whether the last frame's owner wanted autoplay (Quick Look) or not (pane).
     autoplay_owner: bool,
+    /// The latest picture of the current video.
+    texture: Option<TextureHandle>,
 }
 
 impl Default for Media {
     fn default() -> Self {
-        Self { player: None, used: false, dragging: None, volume: 0.8, muted: false, autoplay_owner: false }
+        Self { player: None, used: false, dragging: None, volume: 0.8, muted: false, autoplay_owner: false, texture: None }
     }
 }
 
@@ -49,22 +52,17 @@ impl Media {
         if !self.used {
             self.player = None;
             self.dragging = None;
+            self.texture = None;
         }
         self.used = false;
     }
 
-    /// Hide the video window this frame (a dialog or menu is over it).
-    pub fn hide(&mut self) {
-        if let Some((_, p)) = &mut self.player {
-            p.hide();
-        }
-    }
-
-    fn ensure(&mut self, hwnd: isize, path: &Path, autoplay: bool) -> Result<(), String> {
+    fn ensure(&mut self, path: &Path, autoplay: bool) -> Result<(), String> {
         if self.player.as_ref().is_none_or(|(p, _)| p != path) {
             self.player = None;
             self.dragging = None;
-            let mut p = VideoPlayer::open(hwnd, path, autoplay).map_err(|e| e.message())?;
+            self.texture = None;
+            let mut p = VideoPlayer::open(path, autoplay).map_err(|e| e.message())?;
             p.set_volume(self.volume);
             p.set_muted(self.muted);
             self.player = Some((path.to_path_buf(), p));
@@ -75,11 +73,11 @@ impl Media {
     /// Draw the player for `path` in `rect`: video above, controls below.
     /// Returns false when the file can't be played (the caller can show
     /// its usual preview instead).
-    pub fn show(&mut self, ui: &mut Ui, hwnd: isize, path: &Path, rect: Rect, autoplay: bool) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, path: &Path, rect: Rect, autoplay: bool) -> bool {
         self.used = true;
         let (volume, muted) = (self.volume, self.muted);
         let reused = self.player.as_ref().is_some_and(|(p, _)| p == path);
-        if let Err(e) = self.ensure(hwnd, path, autoplay) {
+        if let Err(e) = self.ensure(path, autoplay) {
             error_box(ui, rect, &e);
             return false;
         }
@@ -95,10 +93,9 @@ impl Media {
             }
         }
         self.autoplay_owner = autoplay;
-        let Self { player: slot, dragging, volume: vol_ref, muted: mute_ref, .. } = self;
+        let Self { player: slot, dragging, volume: vol_ref, muted: mute_ref, texture, .. } = self;
         let player = &mut slot.as_mut().expect("player was just opened").1;
         if let Some(e) = player.error() {
-            player.hide();
             error_box(ui, rect, &e);
             return false;
         }
@@ -107,7 +104,7 @@ impl Media {
         let bar = Rect::from_min_max(pos2(rect.min.x, rect.max.y - BAR_H), rect.max);
         let p = ui.painter();
         p.rect_filled(video_rect, 8.0, Color32::from_rgb(0x10, 0x10, 0x10));
-        // The native video window passes clicks through: a click on the picture plays/pauses.
+        // A click on the picture plays/pauses.
         if ui.interact(video_rect, ui.id().with("media_surface"), Sense::click()).clicked() {
             if player.is_playing() {
                 player.pause();
@@ -125,20 +122,26 @@ impl Media {
                 }
                 _ => video_rect,
             };
-            let visible = shown.intersect(ui.clip_rect());
-            if visible.width() >= 2.0 && visible.height() >= 2.0 {
-                let ppp = ui.ctx().pixels_per_point();
-                player.set_rect(
-                    (visible.min.x * ppp).round() as i32,
-                    (visible.min.y * ppp).round() as i32,
-                    (visible.width() * ppp).round() as i32,
-                    (visible.height() * ppp).round() as i32,
-                );
-            } else {
-                player.hide();
+            // Ask for the picture at the size it is drawn (GPU-scaled).
+            let ppp = ui.ctx().pixels_per_point();
+            let (w, h) = ((shown.width() * ppp).round().max(2.0) as u32, (shown.height() * ppp).round().max(2.0) as u32);
+            if let Some(f) = player.frame(w, h) {
+                let img = ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
+                match texture {
+                    Some(t) => t.set(img, TextureOptions::LINEAR),
+                    None => *texture = Some(ui.ctx().load_texture("media_frame", img, TextureOptions::LINEAR)),
+                }
+            }
+            match texture.as_ref() {
+                Some(t) => {
+                    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    ui.painter().image(t.id(), shown, uv, Color32::WHITE);
+                }
+                None => {
+                    ui.painter().text(video_rect.center(), Align2::CENTER_CENTER, "Loading…", FontId::proportional(13.0), theme::TEXT_DIM);
+                }
             }
         } else {
-            player.hide();
             p.text(video_rect.center(), Align2::CENTER_CENTER, glyph::MUSIC, glyph::font(56.0), theme::tint::ORANGE);
         }
 
@@ -238,7 +241,8 @@ impl Media {
 
         ui.allocate_rect(rect, Sense::hover());
         // Keep the time and seek bar moving.
-        ui.ctx().request_repaint_after(Duration::from_millis(if playing { 100 } else { 400 }));
+        // While playing, repaint at the video's pace (frames arrive ~60/s at most).
+        ui.ctx().request_repaint_after(Duration::from_millis(if playing { 15 } else { 250 }));
         true
     }
 }

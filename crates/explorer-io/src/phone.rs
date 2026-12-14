@@ -27,12 +27,6 @@ pub struct PhoneShare {
     error: Option<String>,
 }
 
-impl PhoneShare {
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-}
-
 impl ExplorerApp {
     /// Open the share window for `files` (may be empty: receive only).
     pub fn open_phone_share(&mut self, files: Vec<PathBuf>) {
@@ -99,7 +93,7 @@ impl ExplorerApp {
         let mut restart = false;
         let mut quick_share = false;
         let ps = &mut self.phone;
-        crate::vault_ui::modal(ctx, "phone_share", 640.0, |ui| {
+        let clicked_outside = crate::vault_ui::modal(ctx, "phone_share", 640.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(glyph::icon(glyph::PHONE, 18.0).color(theme::ACCENT));
                 ui.label(RichText::new("Share with a phone").font(crate::fonts::semibold(16.0)));
@@ -214,7 +208,7 @@ impl ExplorerApp {
             ui.add_space(10.0);
             ui.label(RichText::new("Anyone on this network with the link can use it while this window is open. If Windows asks about the firewall, allow Private networks.").size(11.5).color(theme::TEXT_DIM));
         });
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if clicked_outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
             close = true;
         }
         if restart {

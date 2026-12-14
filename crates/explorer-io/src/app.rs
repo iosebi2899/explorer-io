@@ -762,17 +762,7 @@ impl eframe::App for ExplorerApp {
         self.phone_window(ctx);
         crate::palette::show(self, ctx);
         chrome::resize_edges(ctx);
-        // The video is a native window above egui: hide it under dialogs and menus.
-        let covered = self.palette.open
-            || self.settings_ui.open
-            || self.tools.hashes.is_some()
-            || self.batch.is_some()
-            || self.vault.is_open()
-            || self.phone.is_open()
-            || (!self.quicklook.open && ctx.memory(|m| m.any_popup_open()));
-        if covered {
-            self.media.hide();
-        }
+        // Close the player if nothing drew it; pause when the app loses focus.
         self.media.end_frame(ctx);
 
         if let Some(b) = &mut self.batch {

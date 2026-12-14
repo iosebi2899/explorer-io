@@ -561,3 +561,9 @@ pub fn message_box(title: &str, text: &str) {
         MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONINFORMATION);
     }
 }
+
+/// The user's double-click time from Windows settings.
+pub fn double_click_time() -> std::time::Duration {
+    let ms = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    std::time::Duration::from_millis(if ms == 0 { 500 } else { ms as u64 })
+}

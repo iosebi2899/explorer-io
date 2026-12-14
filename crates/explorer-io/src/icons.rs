@@ -129,7 +129,13 @@ impl Icons {
             return self.request(key, &e.path, px, true);
         }
         if e.is_dir {
-            return self.request(IconKey::Item(e.path.clone(), px, false), &e.path, px, true);
+            let key = IconKey::Item(e.path.clone(), px, false);
+            // A folder whose own icon failed to load (busy, briefly locked)
+            // gets the standard folder icon rather than an outline.
+            if let Some(Slot::Failed) = self.slots.get(&key) {
+                return self.request(IconKey::Virtual(String::new(), true, px.min(32)), &e.path, px, true);
+            }
+            return self.request(key, &e.path, px, true);
         }
         let ext = e.ext.as_str();
         if thumbs && THUMB_EXTS.contains(&ext) {

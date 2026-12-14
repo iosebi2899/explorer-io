@@ -56,9 +56,6 @@ impl VaultUi {
         self.job.is_some()
     }
 
-    pub fn is_open(&self) -> bool {
-        self.dialog.is_some() || self.job.is_some()
-    }
 }
 
 fn wipe(s: &mut String) {
@@ -337,11 +334,13 @@ pub fn locked_screen(ui: &mut egui::Ui, dir: &Path, vault: &mut VaultUi) -> Opti
 }
 
 /// A centered dialog over a dimmed window (same look as Settings).
-pub(crate) fn modal(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+/// Returns true when the dimmed area outside the dialog was clicked.
+pub(crate) fn modal(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut egui::Ui)) -> bool {
     let screen = ctx.screen_rect();
-    egui::Area::new(Id::new((id, "dim"))).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-        let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+    let outside = egui::Area::new(Id::new((id, "dim"))).order(Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+        let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
         ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(153));
+        resp.clicked()
     });
     egui::Area::new(Id::new(id)).order(Order::Foreground).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
         Frame::none()
@@ -355,4 +354,5 @@ pub(crate) fn modal(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(
                 add(ui);
             });
     });
+    outside.inner
 }

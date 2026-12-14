@@ -145,7 +145,7 @@ pub fn tab_strip(app: &mut ExplorerApp, ctx: &egui::Context) {
             let (drag, drag_resp) = ui.allocate_exact_size(vec2(drag_w, 40.0), Sense::click_and_drag());
             let _ = drag;
             let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-            if drag_resp.double_clicked() {
+            if theme::double_click(ui, &drag_resp, "title") {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);

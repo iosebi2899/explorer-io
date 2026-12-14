@@ -138,3 +138,30 @@ pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 pub fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(egui::Button::new(text).stroke(Stroke::new(1.0_f32, BORDER_STRONG)).min_size(egui::vec2(0.0, 32.0)))
 }
+
+/// A double-click on `resp`, paired the way Windows pairs clicks: two
+/// primary clicks on the same widget and `key` (for example the item's
+/// path) within the system double-click time and a few pixels of each
+/// other. After a pair the next click starts over, so clicking quickly
+/// through folders always opens (egui's own `double_clicked` only fires
+/// for exactly the second click of a run and misses the fourth, sixth…).
+pub fn double_click(ui: &egui::Ui, resp: &egui::Response, key: impl std::hash::Hash) -> bool {
+    if !resp.clicked() {
+        return false;
+    }
+    let slot = egui::Id::new("eio_last_click");
+    let this = resp.id.with(key);
+    let now = ui.input(|i| i.time);
+    let pos = resp.interact_pointer_pos().unwrap_or_default();
+    let limit = eio_shell::double_click_time().as_secs_f64();
+    let last: Option<(egui::Id, f64, egui::Pos2)> = ui.ctx().data(|d| d.get_temp(slot));
+    let paired = last.is_some_and(|(id, t, p)| id == this && now - t <= limit && p.distance(pos) <= 6.0);
+    ui.ctx().data_mut(|d| {
+        if paired {
+            d.remove::<(egui::Id, f64, egui::Pos2)>(slot);
+        } else {
+            d.insert_temp(slot, (this, now, pos));
+        }
+    });
+    paired
+}

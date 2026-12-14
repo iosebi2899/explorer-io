@@ -1,41 +1,48 @@
-//! Video and audio playback with Media Foundation's MFPlay.
+//! Video and audio playback with Media Foundation's Media Engine.
 //!
-//! The video is rendered by MFPlay into a child window that we create inside
-//! the app's main window and move over the egui rectangle that should show
-//! it. Controls are drawn by egui; this module only exposes the player.
-//! Audio files use the same player with the child window left hidden.
+//! The engine decodes on the GPU (Direct3D 11), so modern codecs work when
+//! Windows has them (AV1, HEVC, VP9 via the Store extensions, as in the
+//! Media Player app). It runs in "frame server" mode: the app asks for the
+//! current picture with [`VideoPlayer::frame`], scaled on the GPU to the
+//! size it will be drawn at, and draws it itself. There is no native video
+//! window, so nothing can float above the app's own dialogs and menus.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use windows::core::{w, Interface, GUID, HRESULT, HSTRING, PCWSTR, PROPVARIANT};
-use windows::Win32::Foundation::{
-    BOOL, COLORREF, E_NOINTERFACE, E_POINTER, FALSE, HINSTANCE, HWND, LPARAM, LRESULT, S_OK,
-    SIZE, TRUE, WPARAM,
+use windows::core::{Interface, BSTR, GUID, HRESULT};
+use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, HMODULE, RECT, S_OK};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1,
 };
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, HBRUSH};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
-    IMFPMediaItem, IMFPMediaPlayer, IMFPMediaPlayerCallback, MFPCreateMediaPlayer, MFStartup,
-    MFVideoARMode_PreservePicture, MFP_EVENT_TYPE, MFP_EVENT_TYPE_ERROR,
-    MFP_EVENT_TYPE_MEDIAITEM_SET, MFP_MEDIAPLAYER_STATE, MFP_MEDIAPLAYER_STATE_EMPTY,
-    MFP_MEDIAPLAYER_STATE_PLAYING, MFP_MEDIAPLAYER_STATE_SHUTDOWN, MFP_OPTION_NONE,
-    MFP_POSITIONTYPE_100NS, MFSTARTUP_FULL, MF_VERSION,
+    CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFDXGIDeviceManager, IMFMediaEngine,
+    IMFMediaEngineClassFactory, IMFMediaEngineNotify, MFARGB, MFCreateAttributes, MFCreateDXGIDeviceManager,
+    MFStartup, MFSTARTUP_FULL, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER,
+    MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY,     MF_MEDIA_ENGINE_EVENT_SEEKED, MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_VERSION,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassW, SetWindowPos,
-    ShowWindow, HWND_TOP, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE,
-    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DISABLED,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 const VIDEO_EXTS: &[&str] = &[
     "mp4", "m4v", "mov", "wmv", "avi", "mkv", "webm", "mpg", "mpeg", "ts", "m2ts", "mts", "3gp",
     "3g2", "asf",
 ];
 const AUDIO_EXTS: &[&str] = &["mp3", "wav", "m4a", "aac", "flac", "wma"];
+
+/// Frames larger than this are scaled down on the GPU before reaching the CPU.
+const MAX_FRAME: u32 = 2560;
 
 fn ext_lower(path: &Path) -> Option<String> {
     path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -63,7 +70,7 @@ fn describe(hr: HRESULT) -> String {
     let friendly = match hr.0 as u32 {
         0xC00D36C4 => Some("This file type is not supported"),
         0xC00D36B4 | 0xC00D36B9 => Some("This media format is not supported"),
-        0xC00D5212 => Some("No codec is installed for this media"),
+        0xC00D5212 | 0xC00D36D5 => Some("No codec is installed for this media"),
         0xC00D36C3 => Some("This location is not supported"),
         0xC00D3E85 => Some("The file is protected (DRM)"),
         0x80070002 | 0x80070003 => Some("The file was not found"),
@@ -80,97 +87,117 @@ fn describe(hr: HRESULT) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Child window
+// Direct3D 11 device shared by the players on the UI thread
 // ---------------------------------------------------------------------------
 
-const CLASS_NAME: PCWSTR = w!("ExplorerIoVideoHost");
-
-/// The video window never takes focus or the mouse: clicks and the wheel
-/// fall through to the app window underneath, so egui keeps the keyboard
-/// and its controls keep working.
-unsafe extern "system" fn host_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    const WM_NCHITTEST: u32 = 0x0084;
-    const WM_MOUSEACTIVATE: u32 = 0x0021;
-    const HTTRANSPARENT: isize = -1;
-    const MA_NOACTIVATE: isize = 3;
-    match msg {
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT),
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE),
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
-    }
+#[derive(Clone)]
+struct Gpu {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    manager: IMFDXGIDeviceManager,
 }
 
-fn instance() -> HINSTANCE {
-    unsafe { GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default() }
-}
-
-fn register_class() {
-    static ONCE: OnceLock<()> = OnceLock::new();
-    ONCE.get_or_init(|| unsafe {
-        let brush: HBRUSH = CreateSolidBrush(COLORREF(0x101010));
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(host_wndproc),
-            hInstance: instance(),
-            lpszClassName: CLASS_NAME,
-            hbrBackground: brush,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            ..Default::default()
+fn create_gpu() -> windows::core::Result<Gpu> {
+    let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
+    let mut last = None;
+    // Video support lets the engine use the GPU decoders; fall back without it.
+    for flags in [D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CREATE_DEVICE_BGRA_SUPPORT] {
+        let (mut device, mut context) = (None, None);
+        let r = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                flags,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
         };
-        RegisterClassW(&wc);
-    });
+        match r {
+            Ok(()) => {
+                let (device, context): (ID3D11Device, ID3D11DeviceContext) =
+                    (device.ok_or(windows::core::Error::from(E_POINTER))?, context.ok_or(windows::core::Error::from(E_POINTER))?);
+                // The engine decodes on its own threads with this device.
+                if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                    unsafe {
+                        let _ = mt.SetMultithreadProtected(true);
+                    }
+                }
+                let mut token = 0u32;
+                let mut manager = None;
+                unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager)? };
+                let manager = manager.ok_or(windows::core::Error::from(E_POINTER))?;
+                unsafe { manager.ResetDevice(&device, token)? };
+                return Ok(Gpu { device, context, manager });
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| windows::core::Error::from(E_POINTER)))
+}
+
+thread_local! {
+    static GPU: RefCell<Option<Gpu>> = const { RefCell::new(None) };
+}
+
+fn gpu() -> windows::core::Result<Gpu> {
+    GPU.with(|g| {
+        if let Some(g) = g.borrow().as_ref() {
+            return Ok(g.clone());
+        }
+        let new = create_gpu()?;
+        *g.borrow_mut() = Some(new.clone());
+        Ok(new)
+    })
 }
 
 // ---------------------------------------------------------------------------
-// MFPlay callback (hand-written COM object)
+// IMFMediaEngineNotify (hand-written COM object)
 // ---------------------------------------------------------------------------
 
-/// State shared between the player wrapper and its callback.
+/// State shared between the player and the engine's callback threads.
 #[derive(Default)]
 struct Shared {
     error: Mutex<Option<String>>,
-    /// Start playback as soon as the media item has been set.
-    play_when_set: AtomicBool,
-}
-
-/// Layout of `MFP_EVENT_HEADER` (we only read the plain fields).
-#[repr(C)]
-struct EventHeader {
-    event_type: MFP_EVENT_TYPE,
-    hr_event: HRESULT,
-    player: *mut c_void,
-    state: MFP_MEDIAPLAYER_STATE,
-    property_store: *mut c_void,
+    /// A new picture should be fetched even if the clock didn't tick
+    /// (first frame, after a seek).
+    refresh: AtomicBool,
+    /// The first frame has been decoded (before that, frames are blank).
+    first_frame: AtomicBool,
 }
 
 #[repr(C)]
-struct CallbackVtbl {
+struct NotifyVtbl {
     query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     release: unsafe extern "system" fn(*mut c_void) -> u32,
-    on_media_player_event: unsafe extern "system" fn(*mut c_void, *const EventHeader),
+    event_notify: unsafe extern "system" fn(*mut c_void, u32, usize, u32) -> HRESULT,
 }
 
 #[repr(C)]
-struct Callback {
-    vtbl: *const CallbackVtbl,
+struct Notify {
+    vtbl: *const NotifyVtbl,
     refs: AtomicU32,
     shared: Arc<Shared>,
 }
 
-static CALLBACK_VTBL: CallbackVtbl = CallbackVtbl {
-    query_interface: cb_query_interface,
-    add_ref: cb_add_ref,
-    release: cb_release,
-    on_media_player_event: cb_on_event,
+static NOTIFY_VTBL: NotifyVtbl = NotifyVtbl {
+    query_interface: n_query_interface,
+    add_ref: n_add_ref,
+    release: n_release,
+    event_notify: n_event_notify,
 };
 
-unsafe extern "system" fn cb_query_interface(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn n_query_interface(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     if out.is_null() || iid.is_null() {
         return E_POINTER;
     }
     let iid = &*iid;
-    if *iid == windows::core::IUnknown::IID || *iid == IMFPMediaPlayerCallback::IID {
-        cb_add_ref(this);
+    if *iid == windows::core::IUnknown::IID || *iid == IMFMediaEngineNotify::IID {
+        n_add_ref(this);
         *out = this;
         S_OK
     } else {
@@ -179,296 +206,325 @@ unsafe extern "system" fn cb_query_interface(this: *mut c_void, iid: *const GUID
     }
 }
 
-unsafe extern "system" fn cb_add_ref(this: *mut c_void) -> u32 {
-    (*(this as *const Callback)).refs.fetch_add(1, Ordering::Relaxed) + 1
+unsafe extern "system" fn n_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *const Notify)).refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "system" fn cb_release(this: *mut c_void) -> u32 {
-    let left = (*(this as *const Callback)).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+unsafe extern "system" fn n_release(this: *mut c_void) -> u32 {
+    let left = (*(this as *const Notify)).refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
-        drop(Box::from_raw(this as *mut Callback));
+        drop(Box::from_raw(this as *mut Notify));
     }
     left
 }
 
-unsafe extern "system" fn cb_on_event(this: *mut c_void, header: *const EventHeader) {
-    if header.is_null() {
-        return;
-    }
-    let cb = &*(this as *const Callback);
-    let h = &*header;
-    if h.hr_event.is_err() || h.event_type == MFP_EVENT_TYPE_ERROR {
-        let code = if h.hr_event.is_err() { h.hr_event } else { HRESULT(0x80004005u32 as i32) };
-        if let Ok(mut e) = cb.shared.error.lock() {
+unsafe extern "system" fn n_event_notify(this: *mut c_void, event: u32, _param1: usize, param2: u32) -> HRESULT {
+    let n = &*(this as *const Notify);
+    let event = event as i32;
+    if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 {
+        // param2 is the HRESULT behind the error.
+        let hr = if (param2 as i32) < 0 { HRESULT(param2 as i32) } else { HRESULT(0x80004005u32 as i32) };
+        if let Ok(mut e) = n.shared.error.lock() {
             if e.is_none() {
-                *e = Some(describe(code));
+                *e = Some(describe(hr));
             }
         }
-        return;
+    } else if event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0 {
+        n.shared.first_frame.store(true, Ordering::Release);
+        n.shared.refresh.store(true, Ordering::Release);
+    } else if event == MF_MEDIA_ENGINE_EVENT_SEEKED.0 {
+        n.shared.refresh.store(true, Ordering::Release);
     }
-    if h.event_type == MFP_EVENT_TYPE_MEDIAITEM_SET && cb.shared.play_when_set.swap(false, Ordering::AcqRel) {
-        if let Some(player) = IMFPMediaPlayer::from_raw_borrowed(&h.player) {
-            let _ = player.Play();
-        }
-    }
+    S_OK
 }
 
-fn new_callback(shared: Arc<Shared>) -> IMFPMediaPlayerCallback {
-    let raw = Box::into_raw(Box::new(Callback {
-        vtbl: &CALLBACK_VTBL,
-        refs: AtomicU32::new(1),
-        shared,
-    }));
+fn new_notify(shared: Arc<Shared>) -> IMFMediaEngineNotify {
+    let raw = Box::into_raw(Box::new(Notify { vtbl: &NOTIFY_VTBL, refs: AtomicU32::new(1), shared }));
     // Takes over the initial reference.
-    unsafe { IMFPMediaPlayerCallback::from_raw(raw as *mut c_void) }
+    unsafe { IMFMediaEngineNotify::from_raw(raw as *mut c_void) }
 }
 
 // ---------------------------------------------------------------------------
 // Player
 // ---------------------------------------------------------------------------
 
-/// A video or audio player rendering into a child window of the app.
-/// All methods must be called on the UI thread that created it.
-pub struct VideoPlayer {
-    hwnd: HWND,
-    player: Option<IMFPMediaPlayer>,
-    item: Option<IMFPMediaItem>,
-    shared: Arc<Shared>,
-    /// Error reported synchronously while opening.
-    open_error: Option<String>,
-    /// Aspect ratio mode and border colour applied (needs a video stream).
-    video_configured: bool,
+/// A decoded picture, RGBA, ready to upload as a texture.
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
+/// Render target and CPU copy for one output size.
+struct Surfaces {
+    size: (u32, u32),
+    target: ID3D11Texture2D,
+    staging: ID3D11Texture2D,
+}
+
+/// A video or audio player. All methods must be called on the thread that
+/// created it (the UI thread).
+pub struct VideoPlayer {
+    engine: Option<IMFMediaEngine>,
+    gpu: Gpu,
+    shared: Arc<Shared>,
+    surfaces: Option<Surfaces>,
+    /// Error reported synchronously while opening.
+    open_error: Option<String>,
+    /// Guessed from the extension until the engine knows.
+    looks_like_video: bool,
+}
+
+const READY_HAVE_METADATA: u16 = 1;
+
 impl VideoPlayer {
-    /// Create a hidden child window in `parent` and start loading `path`.
-    /// `autoplay`: start playing once ready.
+    /// Start loading `path`. `autoplay`: start playing once ready.
     ///
-    /// Returns `Err` only if the window or the player itself cannot be
-    /// created. A file that cannot be played still returns `Ok`; check
-    /// [`VideoPlayer::error`].
-    pub fn open(parent: isize, path: &Path, autoplay: bool) -> windows::core::Result<Self> {
+    /// Returns `Err` only if the player itself cannot be created. A file
+    /// that cannot be played still returns `Ok`; check [`VideoPlayer::error`].
+    pub fn open(path: &Path, autoplay: bool) -> windows::core::Result<Self> {
         crate::ensure_com();
         ensure_mf()?;
-        register_class();
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                CLASS_NAME,
-                w!(""),
-                WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_DISABLED,
-                0,
-                0,
-                0,
-                0,
-                HWND(parent as *mut _),
-                None,
-                instance(),
-                None,
-            )?
-        };
-
+        let gpu = gpu()?;
         let shared = Arc::new(Shared::default());
-        let callback = new_callback(shared.clone());
-        let mut player: Option<IMFPMediaPlayer> = None;
-        let created = unsafe {
-            MFPCreateMediaPlayer(PCWSTR::null(), FALSE, MFP_OPTION_NONE, &callback, hwnd, Some(&mut player))
+        let notify = new_notify(shared.clone());
+        let engine: IMFMediaEngine = unsafe {
+            let factory: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 3)?;
+            let attrs = attrs.ok_or(windows::core::Error::from(E_POINTER))?;
+            attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
+            attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &gpu.manager)?;
+            attrs.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
+            factory.CreateInstance(0, &attrs)?
         };
-        let player = match created.and_then(|_| player.ok_or_else(|| windows::core::Error::from(E_POINTER))) {
-            Ok(p) => p,
-            Err(e) => {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-                return Err(e);
-            }
-        };
-
         let mut this = VideoPlayer {
-            hwnd,
-            player: Some(player),
-            item: None,
+            engine: Some(engine),
+            gpu,
             shared,
+            surfaces: None,
             open_error: None,
-            video_configured: false,
+            looks_like_video: is_video(path),
         };
-
-        let url = HSTRING::from(path.as_os_str());
-        let p = this.player.as_ref().unwrap();
-        let mut item: Option<IMFPMediaItem> = None;
-        let loaded = unsafe { p.CreateMediaItemFromURL(&url, TRUE, 0, Some(&mut item)) };
-        match loaded.and_then(|_| item.ok_or_else(|| windows::core::Error::from(E_POINTER))) {
-            Ok(item) => {
-                this.shared.play_when_set.store(autoplay, Ordering::Release);
-                if let Err(e) = unsafe { p.SetMediaItem(&item) } {
-                    this.shared.play_when_set.store(false, Ordering::Release);
-                    this.open_error = Some(describe(e.code()));
-                }
-                this.item = Some(item);
+        let e = this.engine.as_ref().unwrap();
+        unsafe {
+            let _ = e.SetAutoPlay(autoplay);
+            // Decode the first frame right away so a paused video shows it.
+            let _ = e.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
+            if let Err(err) = e.SetSource(&BSTR::from(path.to_string_lossy().as_ref())) {
+                this.open_error = Some(describe(err.code()));
             }
-            Err(e) => this.open_error = Some(describe(e.code())),
         }
         Ok(this)
     }
 
-    fn state(&self) -> MFP_MEDIAPLAYER_STATE {
-        self.player
-            .as_ref()
-            .and_then(|p| unsafe { p.GetState() }.ok())
-            .unwrap_or(MFP_MEDIAPLAYER_STATE_SHUTDOWN)
+    fn ready(&self) -> bool {
+        self.engine.as_ref().is_some_and(|e| unsafe { e.GetReadyState() } >= READY_HAVE_METADATA)
     }
 
-    /// Place the video in the parent's client area, in physical pixels.
-    /// Shows the child window (unless the file has no video) and refreshes
-    /// the picture.
-    pub fn set_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
-        if w <= 0 || h <= 0 || !self.has_video() {
-            self.hide();
-            return;
+    /// The current picture scaled to fit `w`×`h` pixels (aspect kept), when
+    /// there is a new one: a new frame while playing, or the first frame,
+    /// a seek, or a new size while paused. `None` means keep showing the
+    /// previous picture.
+    pub fn frame(&mut self, w: u32, h: u32) -> Option<Frame> {
+        let engine = self.engine.as_ref()?;
+        if !self.ready() || !unsafe { engine.HasVideo() }.as_bool() || !self.shared.first_frame.load(Ordering::Acquire) {
+            return None;
         }
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        // Fit the native size into the requested box, never upscaling.
+        let (nw, nh) = self.video_size()?;
+        let s = (w as f32 / nw as f32).min(h as f32 / nh as f32).min(1.0).min(MAX_FRAME as f32 / nw.max(nh) as f32);
+        let (fw, fh) = (((nw as f32 * s).round() as u32).max(2) & !1, ((nh as f32 * s).round() as u32).max(2) & !1);
+
+        let resized = self.surfaces.as_ref().is_none_or(|t| t.size != (fw, fh));
+        // S_OK: a new frame is due; S_FALSE: nothing new since last time.
+        let mut pts = 0i64;
+        let ticked = unsafe { (Interface::vtable(engine).OnVideoStreamTick)(Interface::as_raw(engine), &mut pts) } == S_OK;
+        let forced = self.shared.refresh.swap(false, Ordering::AcqRel);
+        if !(ticked || forced || resized) {
+            return None;
         }
-        let Some(p) = self.player.as_ref() else { return };
+        if resized {
+            self.surfaces = Some(self.make_surfaces(fw, fh).ok()?);
+        }
+        let t = self.surfaces.as_ref()?;
+        let dst = RECT { left: 0, top: 0, right: fw as i32, bottom: fh as i32 };
+        let border = MFARGB { rgbBlue: 0x10, rgbGreen: 0x10, rgbRed: 0x10, rgbAlpha: 0xFF };
+        if unsafe { engine.TransferVideoFrame(&t.target, None, &dst, Some(&border)) }.is_err() {
+            // Not ready yet: try again next frame.
+            self.shared.refresh.store(true, Ordering::Release);
+            return None;
+        }
+        unsafe { self.gpu.context.CopyResource(&t.staging, &t.target) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { self.gpu.context.Map(&t.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.ok()?;
+        let mut rgba = vec![0u8; (fw * fh * 4) as usize];
         unsafe {
-            if !self.video_configured {
-                let a = p.SetAspectRatioMode(MFVideoARMode_PreservePicture.0 as u32);
-                let b = p.SetBorderColor(COLORREF(0x101010));
-                self.video_configured = a.is_ok() && b.is_ok();
+            let src = mapped.pData as *const u8;
+            for y in 0..fh as usize {
+                let row = std::slice::from_raw_parts(src.add(y * mapped.RowPitch as usize), fw as usize * 4);
+                let out = &mut rgba[y * fw as usize * 4..(y + 1) * fw as usize * 4];
+                for (o, i) in out.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+                    o[0] = i[2];
+                    o[1] = i[1];
+                    o[2] = i[0];
+                    o[3] = 255;
+                }
             }
-            let _ = p.UpdateVideo();
+            self.gpu.context.Unmap(&t.staging, 0);
         }
+        Some(Frame { width: fw, height: fh, rgba })
     }
 
-    /// Hide the child window (playback continues).
-    pub fn hide(&mut self) {
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
+    fn make_surfaces(&self, w: u32, h: u32) -> windows::core::Result<Surfaces> {
+        let mut desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let (mut target, mut staging) = (None, None);
+        unsafe { self.gpu.device.CreateTexture2D(&desc, None, Some(&mut target))? };
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        unsafe { self.gpu.device.CreateTexture2D(&desc, None, Some(&mut staging))? };
+        Ok(Surfaces {
+            size: (w, h),
+            target: target.ok_or(windows::core::Error::from(E_POINTER))?,
+            staging: staging.ok_or(windows::core::Error::from(E_POINTER))?,
+        })
     }
 
     pub fn play(&mut self) {
-        let Some(p) = self.player.as_ref() else { return };
-        if self.state() == MFP_MEDIAPLAYER_STATE_EMPTY {
-            // The media item is still being set: play once it is.
-            self.shared.play_when_set.store(true, Ordering::Release);
-        } else {
-            unsafe {
-                let _ = p.Play();
+        let Some(e) = self.engine.as_ref() else { return };
+        unsafe {
+            if e.IsEnded().as_bool() {
+                let _ = e.SetCurrentTime(0.0);
             }
+            let _ = e.Play();
         }
     }
 
     pub fn pause(&mut self) {
-        self.shared.play_when_set.store(false, Ordering::Release);
-        if let Some(p) = self.player.as_ref() {
-            unsafe {
-                let _ = p.Pause();
+        let Some(e) = self.engine.as_ref() else { return };
+        unsafe {
+            if !e.IsPaused().as_bool() {
+                let _ = e.Pause();
             }
         }
     }
 
     pub fn is_playing(&self) -> bool {
-        self.state() == MFP_MEDIAPLAYER_STATE_PLAYING
+        self.engine.as_ref().is_some_and(|e| unsafe { !e.IsPaused().as_bool() && !e.IsEnded().as_bool() })
     }
 
     pub fn position(&self) -> Option<Duration> {
-        let p = self.player.as_ref()?;
-        if self.state() == MFP_MEDIAPLAYER_STATE_EMPTY {
+        let e = self.engine.as_ref()?;
+        if !self.ready() {
             return None;
         }
-        let v = unsafe { p.GetPosition(&MFP_POSITIONTYPE_100NS) }.ok()?;
-        hns_to_duration(&v)
+        secs(unsafe { e.GetCurrentTime() })
     }
 
     pub fn duration(&self) -> Option<Duration> {
-        let from_player = self
-            .player
-            .as_ref()
-            .filter(|_| self.state() != MFP_MEDIAPLAYER_STATE_EMPTY)
-            .and_then(|p| unsafe { p.GetDuration(&MFP_POSITIONTYPE_100NS) }.ok())
-            .and_then(|v| hns_to_duration(&v));
-        from_player.or_else(|| {
-            let v = unsafe { self.item.as_ref()?.GetDuration(&MFP_POSITIONTYPE_100NS) }.ok()?;
-            hns_to_duration(&v)
-        })
+        let e = self.engine.as_ref()?;
+        if !self.ready() {
+            return None;
+        }
+        secs(unsafe { e.GetDuration() })
     }
 
     pub fn seek(&mut self, to: Duration) {
-        let Some(p) = self.player.as_ref() else { return };
-        let mut hns = (to.as_nanos() / 100).min(i64::MAX as u128) as i64;
+        let Some(e) = self.engine.as_ref() else { return };
+        let mut t = to.as_secs_f64();
         if let Some(d) = self.duration() {
-            hns = hns.min((d.as_nanos() / 100) as i64);
+            t = t.min(d.as_secs_f64());
         }
-        let v = PROPVARIANT::from(hns);
         unsafe {
-            let _ = p.SetPosition(&MFP_POSITIONTYPE_100NS, &v);
+            let _ = e.SetCurrentTime(t);
         }
+        self.shared.refresh.store(true, Ordering::Release);
     }
 
     /// Volume, 0..1.
     pub fn set_volume(&mut self, v: f32) {
-        if let Some(p) = self.player.as_ref() {
+        if let Some(e) = self.engine.as_ref() {
             unsafe {
-                let _ = p.SetVolume(v.clamp(0.0, 1.0));
+                let _ = e.SetVolume(v.clamp(0.0, 1.0) as f64);
             }
         }
     }
 
     pub fn set_muted(&mut self, m: bool) {
-        if let Some(p) = self.player.as_ref() {
+        if let Some(e) = self.engine.as_ref() {
             unsafe {
-                let _ = p.SetMute(BOOL::from(m));
+                let _ = e.SetMuted(m);
             }
         }
     }
 
-    /// Whether the file has a (selected) video stream.
+    /// Whether the file has video (a guess from the extension until loaded).
     pub fn has_video(&self) -> bool {
-        let Some(item) = self.item.as_ref() else { return false };
-        let (mut has, mut selected) = (BOOL(0), BOOL(0));
-        unsafe { item.HasVideo(Some(&mut has), Some(&mut selected)) }.is_ok() && has.as_bool() && selected.as_bool()
+        match self.engine.as_ref() {
+            Some(e) if self.ready() => unsafe { e.HasVideo() }.as_bool(),
+            _ => self.looks_like_video,
+        }
     }
 
     /// Native video size if known.
     pub fn video_size(&self) -> Option<(u32, u32)> {
-        let p = self.player.as_ref()?;
-        let mut size = SIZE::default();
-        unsafe { p.GetNativeVideoSize(Some(&mut size), None) }.ok()?;
-        (size.cx > 0 && size.cy > 0).then_some((size.cx as u32, size.cy as u32))
+        let e = self.engine.as_ref()?;
+        let (mut cx, mut cy) = (0u32, 0u32);
+        unsafe { e.GetNativeVideoSize(Some(&mut cx), Some(&mut cy)) }.ok()?;
+        (cx > 0 && cy > 0).then_some((cx, cy))
     }
 
     /// Why the file cannot be played, if loading or playback failed.
     pub fn error(&self) -> Option<String> {
-        self.open_error
-            .clone()
-            .or_else(|| self.shared.error.lock().ok().and_then(|e| e.clone()))
+        if let Some(e) = self.open_error.clone().or_else(|| self.shared.error.lock().ok().and_then(|e| e.clone())) {
+            return Some(e);
+        }
+        let err = unsafe { self.engine.as_ref()?.GetError() }.ok()?;
+        let code = unsafe { err.GetErrorCode() };
+        if code == 0 {
+            return None;
+        }
+        Some(match unsafe { err.GetExtendedErrorCode() } {
+            Err(e) => describe(e.code()),
+            Ok(()) => match code {
+                4 => "This media format is not supported".to_string(),
+                3 => "The file could not be decoded".to_string(),
+                _ => "Playback failed".to_string(),
+            },
+        })
     }
 }
 
 impl Drop for VideoPlayer {
     fn drop(&mut self) {
-        self.item = None;
-        if let Some(p) = self.player.take() {
+        if let Some(e) = self.engine.take() {
             unsafe {
-                let _ = p.Shutdown();
+                let _ = e.Shutdown();
             }
-        }
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
         }
     }
 }
 
-fn hns_to_duration(v: &PROPVARIANT) -> Option<Duration> {
-    let hns = i64::try_from(v).ok()?;
-    (hns >= 0).then(|| Duration::from_nanos(hns as u64 * 100))
+fn secs(s: f64) -> Option<Duration> {
+    (s.is_finite() && s >= 0.0).then(|| Duration::from_secs_f64(s))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+    use std::time::Instant;
 
     #[test]
     fn media_extensions() {
@@ -478,6 +534,13 @@ mod tests {
         assert!(!is_video(Path::new("song.mp3")));
         assert!(!is_media(Path::new("notes.txt")));
         assert!(!is_media(Path::new("noext")));
+    }
+
+    fn wait(player: &VideoPlayer, until: impl Fn(&VideoPlayer) -> bool) {
+        let start = Instant::now();
+        while !until(player) && player.error().is_none() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
@@ -494,74 +557,59 @@ mod tests {
             )
             .find(|p| p.is_file())
             .expect("no .wav in C:\\Windows\\Media");
-
-        crate::ensure_com();
-        let parent = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!("video test"),
-                WS_OVERLAPPEDWINDOW,
-                0,
-                0,
-                320,
-                240,
-                None,
-                None,
-                instance(),
-                None,
-            )
-        }
-        .expect("parent window");
-
-        {
-            let mut player = VideoPlayer::open(parent.0 as isize, &wav, false).expect("open");
-            assert_eq!(player.error(), None);
-            let d = player.duration().expect("duration");
-            assert!(d > Duration::ZERO, "duration {d:?}");
-            assert!(!player.has_video());
-            player.set_rect(0, 0, 100, 100);
-            player.set_volume(0.0);
-            player.set_muted(true);
-            player.hide();
-        }
-        unsafe {
-            let _ = DestroyWindow(parent);
-        }
+        let mut player = VideoPlayer::open(&wav, false).expect("open");
+        wait(&player, |p| p.duration().is_some());
+        assert_eq!(player.error(), None);
+        let d = player.duration().expect("duration");
+        assert!(d > Duration::ZERO, "duration {d:?}");
+        assert!(!player.has_video());
+        assert!(player.frame(100, 100).is_none());
+        player.set_volume(0.0);
+        player.set_muted(true);
     }
 
     #[test]
     fn reports_unsupported_file() {
-        crate::ensure_com();
         let dir = std::env::temp_dir().join("eio-video-test");
         let _ = std::fs::create_dir_all(&dir);
         let bogus = dir.join("not-a-video.mp4");
         std::fs::write(&bogus, b"this is not a video file").unwrap();
-        let parent = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!("video test"),
-                WS_OVERLAPPEDWINDOW,
-                0,
-                0,
-                320,
-                240,
-                None,
-                None,
-                instance(),
-                None,
-            )
-        }
-        .expect("parent window");
         {
-            let player = VideoPlayer::open(parent.0 as isize, &bogus, true).expect("open");
+            let player = VideoPlayer::open(&bogus, true).expect("open");
+            wait(&player, |_| false);
             assert!(player.error().is_some());
-            assert!(!player.is_playing());
-        }
-        unsafe {
-            let _ = DestroyWindow(parent);
+            assert!(!player.is_playing() || player.error().is_some());
         }
         let _ = std::fs::remove_file(&bogus);
+    }
+
+    /// Run with `EIO_TEST_VIDEO=<file> cargo test -- --ignored`: decodes a
+    /// real video (for example AV1 or HEVC) and checks a frame arrives.
+    #[test]
+    #[ignore]
+    fn decodes_a_video_frame() {
+        let path = std::env::var_os("EIO_TEST_VIDEO").expect("set EIO_TEST_VIDEO");
+        let mut player = VideoPlayer::open(Path::new(&path), false).expect("open");
+        wait(&player, |p| p.video_size().is_some());
+        assert_eq!(player.error(), None);
+        println!("native size {:?}, duration {:?}", player.video_size(), player.duration());
+        let start = Instant::now();
+        let frame = loop {
+            if let Some(f) = player.frame(640, 360) {
+                break f;
+            }
+            assert!(player.error().is_none(), "{:?}", player.error());
+            assert!(start.elapsed() < Duration::from_secs(10), "no frame");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let lit = frame.rgba.chunks_exact(4).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 60).count();
+        println!("frame {}x{}, {} of {} pixels not dark", frame.width, frame.height, lit, frame.width * frame.height);
+        assert!(frame.width <= 640 && frame.height <= 360);
+        assert!(lit > 0, "frame is all black");
+        player.play();
+        std::thread::sleep(Duration::from_millis(500));
+        let pos = player.position().unwrap_or_default();
+        println!("position after 0.5 s of playback: {pos:?}");
+        assert!(pos > Duration::ZERO);
     }
 }

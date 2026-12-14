@@ -46,7 +46,7 @@ impl ExplorerApp {
         let before_hidden = self.settings.show_hidden;
         let screen = ctx.screen_rect();
         // Dim the window; a click outside the dialog closes it.
-        let dim = egui::Area::new(Id::new("settings_dim")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+        let dim = egui::Area::new(Id::new("settings_dim")).order(Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(153));
             resp
