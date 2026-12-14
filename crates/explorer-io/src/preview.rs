@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::SystemTime;
 
-use egui::{ColorImage, FontId, Frame, Margin, RichText, ScrollArea, TextureHandle, TextureOptions, Vec2};
+use egui::{vec2, Color32, ColorImage, FontId, Frame, Margin, Rect, RichText, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions};
 
-use crate::app::ExplorerApp;
+use crate::app::{Action, ExplorerApp};
 use crate::{glyph, theme};
 
 /// Largest text shown, and how much of a file is sniffed for text.
@@ -151,20 +151,25 @@ fn read_text(path: &Path, known: bool) -> Option<String> {
     Some(s)
 }
 
-/// The right-hand pane.
+/// The right-hand details pane (Alt+P).
 pub fn pane(app: &mut ExplorerApp, ctx: &egui::Context) {
     if !app.settings.show_preview {
         app.preview.clear();
         return;
     }
     app.preview.poll(ctx);
-    let frame = Frame::none().fill(theme::BG_CHROME).inner_margin(Margin::same(12.0));
+    let frame = Frame::none()
+        .fill(theme::BG_SIDE)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+        .inner_margin(Margin::symmetric(18.0, 20.0));
     let resp = egui::SidePanel::right("preview")
         .frame(frame)
         .resizable(true)
+        .show_separator_line(false)
         .default_width(app.settings.preview_width)
-        .width_range(220.0..=900.0)
+        .width_range(240.0..=900.0)
         .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
             let tab = &app.tabs[app.active];
             let sel = tab.selection();
             let target = target(tab);
@@ -172,25 +177,24 @@ pub fn pane(app: &mut ExplorerApp, ctx: &egui::Context) {
                 app.preview.clear();
                 let files: Vec<_> = sel.iter().filter(|e| !e.is_dir).collect();
                 let bytes: u64 = files.iter().map(|e| e.size).sum();
-                ui.add_space(30.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(glyph::icon(glyph::DOCUMENT, 48.0).color(theme::TEXT_DIM));
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(format!("{} items selected", sel.len())).size(16.0));
-                    if !files.is_empty() {
-                        ui.label(RichText::new(eio_core::format_size(bytes)).color(theme::TEXT_DIM));
-                    }
-                });
+                icon_box(ui, glyph::DOCUMENT, theme::tint::SLATE);
+                ui.add_space(12.0);
+                ui.label(RichText::new(format!("{} items selected", sel.len())).font(crate::fonts::semibold(15.0)));
+                if !files.is_empty() {
+                    ui.label(RichText::new(eio_core::format_size(bytes)).color(theme::TEXT_DIM));
+                }
                 return;
             }
             let Some(e) = target else {
                 app.preview.clear();
-                ui.add_space(30.0);
-                ui.vertical_centered(|ui| ui.label(RichText::new("Select a file to preview its contents.").color(theme::TEXT_DIM)));
+                icon_box(ui, glyph::PREVIEW, theme::TEXT_DIM);
+                ui.add_space(12.0);
+                ui.label(RichText::new("Select a file to see its details and preview.").color(theme::TEXT_DIM));
                 return;
             };
             let (name, path, is_dir) = (e.name.clone(), e.path.clone(), e.is_dir);
-            let mut details: Vec<(String, String)> = vec![("Type".into(), e.type_name.to_string())];
+            let type_name = e.type_name.to_string();
+            let mut details: Vec<(String, String)> = Vec::new();
             if !is_dir {
                 details.push(("Size".into(), eio_core::format_size(e.size)));
             }
@@ -200,46 +204,108 @@ pub fn pane(app: &mut ExplorerApp, ctx: &egui::Context) {
             if let Some(c) = e.created {
                 details.push(("Created".into(), eio_shell::format_time(c)));
             }
-            let in_archive = e.inner.is_some();
+            if let Some(parent) = path.parent() {
+                details.push(("Location".into(), short_location(parent)));
+            }
             let modified = e.modified;
-            if in_archive {
-                app.preview.clear();
-            } else {
-                app.preview.want(ctx, &path, is_dir, modified, THUMB_PX);
+            // Inside an archive: preview an extracted temp copy of the entry.
+            let (source, peek_note) = match (&e.inner, tab.loc.archive()) {
+                (Some(inner), Some((file, _))) if !is_dir => match crate::peek::get(ctx, file, inner, e.size) {
+                    crate::peek::Peek::Ready(p) => (Some(p), None),
+                    crate::peek::Peek::Pending => (None, Some(String::new())),
+                    crate::peek::Peek::Failed(m) => (None, Some(m)),
+                },
+                (Some(_), _) => (None, None),
+                (None, _) => (Some(path.clone()), None),
+            };
+            let is_media = !is_dir && source.as_deref().is_some_and(crate::media::is_media);
+            match &source {
+                Some(src) => app.preview.want(ctx, src, is_dir, modified, THUMB_PX),
+                None => app.preview.clear(),
             }
-            let p = &app.preview;
 
-            ui.label(RichText::new(&name).size(16.0).strong());
-            ui.add_space(8.0);
             let avail = ui.available_width();
-            if let Some(t) = &p.thumb {
-                let size = t.size_vec2();
-                // Fit the pane, never larger than the image's own pixels.
-                let scale = (avail / size.x).min(360.0 / size.y).min(1.0 / ui.ctx().pixels_per_point()).max(0.05);
-                let shown = size * scale;
-                ui.vertical_centered(|ui| ui.add(egui::Image::new((t.id(), shown))));
-                ui.add_space(8.0);
-            } else if p.loading {
-                ui.add_space(20.0);
-                ui.vertical_centered(|ui| ui.spinner());
-                ui.add_space(20.0);
+            // Quick Look owns the player while it is open.
+            let playing = is_media && !app.quicklook.open && {
+                let h = (avail * 9.0 / 16.0).clamp(120.0, 420.0) + 46.0;
+                let (rect, _) = ui.allocate_exact_size(vec2(avail, h), Sense::hover());
+                app.media.show(ui, app.hwnd, source.as_deref().unwrap_or(&path), rect, false)
+            };
+            let p = &app.preview;
+            if playing {
+                // Player drawn above.
+            } else if let Some(t) = &p.thumb {
+                let size = t.size_vec2() / ui.ctx().pixels_per_point();
+                let scale = (avail / size.x).min(360.0 / size.y).min(1.0).max(0.05);
+                let (rect, _) = ui.allocate_exact_size(vec2(avail, (size.y * scale).max(120.0)), Sense::hover());
+                ui.painter().rect_filled(rect, 8.0, theme::BG_RAISED);
+                let r = Rect::from_center_size(rect.center(), size * scale);
+                ui.painter().image(t.id(), r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            } else if p.loading || peek_note.as_deref() == Some("") {
+                let (rect, _) = ui.allocate_exact_size(vec2(avail, 120.0), Sense::hover());
+                ui.painter().rect_filled(rect, 8.0, theme::BG_RAISED);
+                ui.put(Rect::from_center_size(rect.center(), vec2(24.0, 24.0)), egui::Spinner::new());
+            } else {
+                let (g, tint) = if is_dir { (glyph::FOLDER_FILL, theme::FOLDER) } else { (glyph::DOCUMENT, theme::tint::SLATE) };
+                icon_box(ui, g, tint);
             }
-            egui::Grid::new("preview_details").num_columns(2).spacing(Vec2::new(12.0, 4.0)).show(ui, |ui| {
-                for (k, v) in details.iter().chain(p.info.iter()) {
-                    ui.label(RichText::new(k).color(theme::TEXT_DIM).size(12.5));
-                    ui.label(RichText::new(v).size(12.5));
-                    ui.end_row();
+            if let Some(note) = peek_note.as_deref().filter(|n| !n.is_empty()) {
+                ui.add_space(6.0);
+                ui.label(RichText::new(note).size(12.0).color(theme::TEXT_DIM));
+            }
+            ui.add_space(14.0);
+            ui.add(egui::Label::new(RichText::new(&name).font(crate::fonts::semibold(15.0))).wrap());
+            ui.label(RichText::new(type_name).color(theme::TEXT_DIM));
+            ui.add_space(12.0);
+            for (k, v) in details.iter().chain(p.info.iter()) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(k).size(12.0).color(theme::TEXT_DIM));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(v).size(12.0)).truncate());
+                    });
+                });
+                ui.add_space(4.0);
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let w = (ui.available_width() - 8.0) / 2.0;
+                let open = ui.add_sized([w, 32.0], egui::Button::new(RichText::new("Open").color(theme::ON_ACCENT).strong()).fill(theme::ACCENT));
+                if open.clicked() {
+                    app.actions.push(Action::OpenSelected);
+                }
+                let copy = ui.add_sized([w, 32.0], egui::Button::new("Copy path").stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG)));
+                if copy.clicked() {
+                    app.actions.push(Action::CopyText(path.display().to_string()));
                 }
             });
-            if let Some(text) = &p.text {
-                ui.add_space(8.0);
-                ui.separator();
-                ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(text.as_str()).font(FontId::monospace(12.0)).color(theme::TEXT)).extend());
+            if let Some(text) = &app.preview.text {
+                ui.add_space(14.0);
+                Frame::none().fill(theme::BG_INPUT).stroke(Stroke::new(1.0_f32, theme::BORDER)).rounding(8.0).inner_margin(Margin::same(10.0)).show(ui, |ui| {
+                    ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(text.as_str()).font(FontId::monospace(12.0)).color(theme::TEXT)).extend());
+                    });
                 });
             }
         });
     app.settings.preview_width = resp.response.rect.width();
+}
+
+/// The 120 px rounded box with a large icon, when there is no picture.
+fn icon_box(ui: &mut egui::Ui, g: &str, tint: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 120.0), Sense::hover());
+    ui.painter().rect_filled(rect, 8.0, theme::BG_RAISED);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, g, glyph::font(40.0), tint);
+}
+
+/// "…\parent\folder" for long paths.
+fn short_location(p: &Path) -> String {
+    let parts: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().trim_end_matches('\\').to_string()).collect();
+    if parts.len() <= 3 {
+        p.display().to_string()
+    } else {
+        format!("…\\{}\\{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    }
 }
 
 /// What a preview shows: the single selected item, else the cursor item.

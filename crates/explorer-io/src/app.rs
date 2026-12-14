@@ -30,6 +30,8 @@ pub enum MenuTarget {
 /// Everything the UI can ask for. Widgets push actions; they are applied
 /// after the frame is laid out, which keeps borrowing simple.
 pub enum Action {
+    /// Downloads "Sort into categories" switch.
+    OrganizeDownloads(bool),
     Navigate(Location),
     NewTab(Location),
     CloseTab(usize),
@@ -112,6 +114,8 @@ pub struct NavState {
     /// Expanded tree nodes, keyed by (section, path).
     pub expanded: HashSet<(u8, PathBuf)>,
     pub children: HashMap<PathBuf, Vec<(String, PathBuf)>>,
+    /// Archive files directly in a folder, shown after its subfolders.
+    pub archives: HashMap<PathBuf, Vec<(String, PathBuf)>>,
 }
 
 /// Files being dragged over the window (from anywhere, including us).
@@ -168,6 +172,9 @@ pub struct ExplorerApp {
     pub arc: ArcState,
     pub preview: crate::preview::Preview,
     pub quicklook: crate::quicklook::QuickLook,
+    pub media: crate::media::Media,
+    pub vault: crate::vault_ui::VaultUi,
+    pub phone: crate::phone::PhoneShare,
     pub palette: crate::palette::Palette,
     pub tools: crate::tools::Tools,
     pub settings_ui: crate::settings_ui::SettingsUi,
@@ -204,7 +211,7 @@ impl ExplorerApp {
             home: KnownFolder::Profile.path(),
             drives: Vec::new(),
             drives_rx: None,
-            nav: NavState { expanded: HashSet::new(), children: HashMap::new() },
+            nav: NavState { expanded: HashSet::new(), children: HashMap::new(), archives: HashMap::new() },
             actions: Vec::new(),
             address: AddressState { editing: false, text: String::new(), request_focus: false },
             search_focus: false,
@@ -221,6 +228,9 @@ impl ExplorerApp {
             arc: ArcState::default(),
             preview: Default::default(),
             quicklook: Default::default(),
+            media: Default::default(),
+            vault: Default::default(),
+            phone: Default::default(),
             palette: Default::default(),
             tools: Default::default(),
             settings_ui: Default::default(),
@@ -354,6 +364,7 @@ impl ExplorerApp {
             }
         }
         self.nav.children.remove(dir);
+        self.nav.archives.remove(dir);
         self.subdir_cache.remove(dir);
     }
 
@@ -433,7 +444,8 @@ impl ExplorerApp {
             if i.consume_key(alt, Key::P) {
                 self.settings.show_preview = !self.settings.show_preview;
             }
-            if i.consume_key(cmd_shift, Key::P) || i.consume_key(Modifiers::NONE, Key::F1) {
+            // ` (the key under Esc, in any layout) or F1; not while typing in a box.
+            if (!text_focus && crate::palette::take_toggle_key(i)) || i.consume_key(Modifiers::NONE, Key::F1) {
                 later.push(ExplorerApp::toggle_palette);
             }
             if i.consume_key(cmd, Key::Comma) {
@@ -715,6 +727,7 @@ impl eframe::App for ExplorerApp {
         self.poll_background(ctx);
         self.poll_jobs();
         self.poll_tools();
+        self.organize_tick(ctx);
         let show_hidden = self.settings.show_hidden;
         for idx in [Some(self.active), self.other_index()].into_iter().flatten() {
             let t = &mut self.tabs[idx];
@@ -745,7 +758,22 @@ impl eframe::App for ExplorerApp {
         crate::quicklook::show(self, ctx);
         self.hash_window(ctx);
         self.settings_window(ctx);
+        self.vault_windows(ctx);
+        self.phone_window(ctx);
         crate::palette::show(self, ctx);
+        chrome::resize_edges(ctx);
+        // The video is a native window above egui: hide it under dialogs and menus.
+        let covered = self.palette.open
+            || self.settings_ui.open
+            || self.tools.hashes.is_some()
+            || self.batch.is_some()
+            || self.vault.is_open()
+            || self.phone.is_open()
+            || (!self.quicklook.open && ctx.memory(|m| m.any_popup_open()));
+        if covered {
+            self.media.hide();
+        }
+        self.media.end_frame(ctx);
 
         if let Some(b) = &mut self.batch {
             if let Some(changes) = b.show(ctx) {
@@ -782,5 +810,6 @@ impl eframe::App for ExplorerApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_session();
+        crate::peek::cleanup();
     }
 }

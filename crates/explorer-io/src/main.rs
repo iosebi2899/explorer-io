@@ -9,10 +9,15 @@ mod glyph;
 mod icons;
 mod install;
 mod nav;
+mod organize;
 mod preview;
+mod media;
 mod palette;
+mod phone;
+mod peek;
 mod quicklook;
 mod tools;
+mod vault_ui;
 mod rename;
 mod settings;
 mod settings_ui;
@@ -37,7 +42,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("explorer-io")
             .with_inner_size([1240.0, 780.0])
-            .with_min_inner_size([640.0, 400.0]),
+            .with_min_inner_size([640.0, 400.0])
+            .with_decorations(false),
         ..Default::default()
     };
 

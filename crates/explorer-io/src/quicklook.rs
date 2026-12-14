@@ -43,11 +43,21 @@ pub fn show(app: &mut ExplorerApp, ctx: &egui::Context) {
     if !e.modified_text.is_empty() {
         facts.push(e.modified_text.clone());
     }
+    // Inside an archive: show an extracted temp copy of the entry.
+    let (source, peek_note) = match (&e.inner, tab.loc.archive()) {
+        (Some(inner), Some((file, _))) if !is_dir => match crate::peek::get(ctx, file, inner, e.size) {
+            crate::peek::Peek::Ready(p) => (Some(p), None),
+            crate::peek::Peek::Pending => (None, Some(String::new())),
+            crate::peek::Peek::Failed(m) => (None, Some(m)),
+        },
+        (Some(_), _) => (None, None),
+        (None, _) => (Some(path.clone()), None),
+    };
+    let is_media = !is_dir && source.as_deref().is_some_and(crate::media::is_media);
     let ql = &mut app.quicklook;
-    if in_archive {
-        ql.loader.clear();
-    } else {
-        ql.loader.want(ctx, &path, is_dir, modified, QL_PX);
+    match &source {
+        Some(src) => ql.loader.want(ctx, src, is_dir, modified, QL_PX),
+        None => ql.loader.clear(),
     }
     ql.loader.poll(ctx);
 
@@ -67,20 +77,20 @@ pub fn show(app: &mut ExplorerApp, ctx: &egui::Context) {
         ui.set_min_size(size);
         ui.set_max_size(size);
         Frame::none()
-            .fill(theme::BG_RAISED)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+            .fill(theme::BG_DIALOG)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_STRONG))
             .rounding(10.0)
             .inner_margin(Margin::same(14.0))
             .show(ui, |ui| {
                 ui.set_min_size(size - vec2(28.0, 28.0));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&name).size(17.0).strong());
+                    ui.label(RichText::new(&name).font(crate::fonts::semibold(16.0)));
                     ui.label(RichText::new(facts.join("  ·  ")).color(theme::TEXT_DIM));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(glyph::icon(glyph::CLOSE, 12.0)).on_hover_text("Close (Space / Esc)").clicked() {
                             close = true;
                         }
-                        if !in_archive && ui.button("Open").on_hover_text("Enter").clicked() {
+                        if !in_archive && theme::primary_button(ui, "Open").on_hover_text("Enter").clicked() {
                             open_it = true;
                         }
                     });
@@ -88,7 +98,9 @@ pub fn show(app: &mut ExplorerApp, ctx: &egui::Context) {
                 ui.separator();
                 let body = ui.available_rect_before_wrap();
                 let p = &app.quicklook.loader;
-                if let Some(text) = &p.text {
+                if is_media && app.media.show(ui, app.hwnd, source.as_deref().unwrap_or(&path), body, true) {
+                    // Playing.
+                } else if let Some(text) = &p.text {
                     ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(text.as_str()).font(FontId::monospace(13.0)).color(theme::TEXT)).extend());
                     });
@@ -100,11 +112,11 @@ pub fn show(app: &mut ExplorerApp, ctx: &egui::Context) {
                     let r = Rect::from_center_size(body.center(), img * scale);
                     ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                     ui.allocate_rect(body, Sense::hover());
-                } else if p.loading {
+                } else if p.loading || peek_note.as_deref() == Some("") {
                     ui.put(Rect::from_center_size(body.center(), vec2(40.0, 40.0)), egui::Spinner::new().size(40.0));
                     ui.allocate_rect(body, Sense::hover());
                 } else {
-                    let msg = if in_archive { "Open the item to see it (it is inside an archive)." } else { "No preview for this item." };
+                    let msg = peek_note.as_deref().filter(|n| !n.is_empty()).unwrap_or("No preview for this item.");
                     ui.painter().text(body.center(), Align2::CENTER_CENTER, msg, FontId::proportional(15.0), theme::TEXT_DIM);
                     ui.allocate_rect(body, Sense::hover());
                 }

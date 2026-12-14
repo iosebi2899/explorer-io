@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/eio-shell", "crates/eio-core", "crates/explorer-io", "crates/eio-archive"]
+members = ["crates/eio-shell", "crates/eio-core", "crates/explorer-io", "crates/eio-archive", "crates/eio-vault", "crates/eio-share"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,8 @@ license = "MIT"
 [workspace.dependencies]
 eio-shell = { path = "crates/eio-shell" }
 eio-core = { path = "crates/eio-core" }
+eio-vault = { path = "crates/eio-vault" }
+eio-share = { path = "crates/eio-share" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -34,6 +36,7 @@ windows = { version = "0.58", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_Security",
+    "Win32_Media_MediaFoundation",
 ] }
 raw-window-handle = "0.6"
 notify = "6"

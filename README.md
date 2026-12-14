@@ -29,7 +29,7 @@ Requires Rust (stable, MSVC) and the Visual Studio C++ Build Tools.
 | Ctrl+L / Alt+D / F4 | Edit address (paths, `%VARS%`, `shell:downloads`, or a command) |
 | Ctrl+F / Ctrl+E / F3 | Search: typing filters this folder, Enter searches all subfolders (`*`/`?` wildcards, several words = all must match), Esc stops |
 | Space | Quick Look: the selected item large over the window (arrows move, Esc/Space closes, Enter opens) |
-| Ctrl+Shift+P / F1 | Command palette: fuzzy-find any command, place, or item in this folder |
+| ` (key under Esc, any layout) / F1 | Command palette: fuzzy-find any command, place, or item in this folder |
 | Ctrl+\ | Dual pane on/off; Tab switches panes; Shift+F5 / Shift+F6 copy / move the selection to the other pane |
 | Ctrl+Shift+S | Calculate folder sizes (selected folders, or all here); they show and sort in the Size column |
 | Ctrl+, | Settings: view options, start-up, Win+E and folder integration, install / uninstall |
@@ -56,6 +56,19 @@ Requires Rust (stable, MSVC) and the Visual Studio C++ Build Tools.
 - Add files to an archive (drop, paste or Add files…), delete entries, test integrity, archive info, convert between formats.
 - Jobs run in the background with progress and cancel; passwords are asked for when needed.
 - Not supported: creating or modifying RAR (proprietary format), self-extracting archives, recovery records.
+- Archives also expand in the navigation tree, and files inside them preview in the details pane and Quick Look
+  (an extracted temporary copy, deleted on exit).
+
+## More
+
+- **Organise Downloads:** a switch at the top of the Downloads folder sorts files into Images, Videos, Documents,
+  Archives, Installers, Music and Other, including new downloads while it is on. Switching it off moves every file back.
+- **Share to phone** (Share button, right-click, or the palette): a QR code opens a page in the phone's browser to
+  download the selected files or send files to this PC. Works with iPhone, iPad, Mac and Android on the same Wi-Fi, no
+  app needed. "Send with Quick Share" hands files to Google's Quick Share for Windows when it is installed.
+- **Lock folder with password** (right-click a folder): encrypts its files with AES-256 (key from the password with
+  Argon2id). A locked folder shows an unlock screen. A forgotten password can't be recovered.
+- Videos and audio play in Quick Look (autoplay) and the details pane, with play/pause, seek and volume.
 
 Settings and the open tabs are saved to `%APPDATA%\explorer-io\settings.json`.
 

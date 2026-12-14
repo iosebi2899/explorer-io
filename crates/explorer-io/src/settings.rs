@@ -21,6 +21,10 @@ pub struct Settings {
     /// Preview pane on the right (Alt+P) and its width.
     pub show_preview: bool,
     pub preview_width: f32,
+    /// Search box "Subfolders" toggle: Enter searches all subfolders.
+    pub search_subfolders: bool,
+    /// Downloads: "Sort into categories" is on.
+    pub organize_downloads: bool,
 }
 
 impl Default for Settings {
@@ -36,22 +40,28 @@ impl Default for Settings {
             session_tabs: Vec::new(),
             session_active: 0,
             show_preview: false,
-            preview_width: 340.0,
+            preview_width: 300.0,
+            search_subfolders: true,
+            organize_downloads: false,
         }
     }
 }
 
 fn file() -> Option<PathBuf> {
-    eio_shell::KnownFolder::RoamingAppData
-        .path()
-        .map(|p| p.join("explorer-io").join("settings.json"))
+    Settings::dir().map(|d| d.join("settings.json"))
 }
 
 impl Settings {
+    /// %APPDATA%\explorer-io
+    pub fn dir() -> Option<PathBuf> {
+        eio_shell::KnownFolder::RoamingAppData.path().map(|p| p.join("explorer-io"))
+    }
+
     pub fn load() -> Self {
         file()
             .and_then(|f| std::fs::read(f).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            // Accept a UTF-8 byte-order mark (Notepad and PowerShell add one).
+            .and_then(|b| serde_json::from_slice(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).ok())
             .unwrap_or_default()
     }
 

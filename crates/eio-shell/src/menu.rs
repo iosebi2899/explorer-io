@@ -169,6 +169,14 @@ impl ContextMenu {
         }
     }
 
+    /// The command id of the first shell entry whose label contains
+    /// `needle` (case-insensitive, & accelerators ignored), searching
+    /// submenus too. Used to run "Send with Quick Share" directly.
+    pub fn find_command(&self, needle: &str) -> Option<u32> {
+        let needle = needle.to_lowercase();
+        unsafe { find_in(self.hmenu, &needle, 0) }
+    }
+
     /// Run a shell command picked from the menu.
     pub fn invoke(&self, cmd: u32) -> anyhow::Result<()> {
         unsafe {
@@ -198,6 +206,35 @@ impl ContextMenu {
             Ok(())
         }
     }
+}
+
+unsafe fn find_in(menu: HMENU, needle: &str, depth: u32) -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetSubMenu, MF_BYPOSITION as BYPOS};
+    let n = GetMenuItemCount(menu);
+    for i in 0..n.max(0) {
+        let sub = GetSubMenu(menu, i);
+        if !sub.is_invalid() {
+            if depth < 2 {
+                if let Some(c) = find_in(sub, needle, depth + 1) {
+                    return Some(c);
+                }
+            }
+            continue;
+        }
+        let mut buf = [0u16; 256];
+        let len = GetMenuStringW(menu, i as u32, Some(&mut buf), BYPOS);
+        if len <= 0 {
+            continue;
+        }
+        let label = String::from_utf16_lossy(&buf[..len as usize]).replace('&', "").to_lowercase();
+        if label.contains(needle) {
+            let id = GetMenuItemID(menu, i);
+            if (SHELL_FIRST..=SHELL_LAST).contains(&id) {
+                return Some(id);
+            }
+        }
+    }
+    None
 }
 
 /// A native popup menu with only the app's own items (for things that are
@@ -246,5 +283,22 @@ impl Drop for ContextMenu {
         unsafe {
             let _ = DestroyMenu(self.hmenu);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Run with `--ignored`: lists whether Quick Share is in this PC's menu.
+    #[test]
+    #[ignore]
+    fn quick_share_entry() {
+        let f = std::env::temp_dir().join("eio-menu-probe.txt");
+        std::fs::write(&f, "x").unwrap();
+        let m = super::ContextMenu::for_items(0, &[f.clone()], false).unwrap();
+        println!("quick share: {:?}", m.find_command("quick share"));
+        println!("nearby share: {:?}", m.find_command("nearby"));
+        println!("send to: {:?}", m.find_command("send to"));
+        drop(m);
+        let _ = std::fs::remove_file(f);
     }
 }

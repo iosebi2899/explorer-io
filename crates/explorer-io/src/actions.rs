@@ -28,6 +28,10 @@ const X_COPY_TO: u32 = EXTRA_FIRST + 10;
 const X_MOVE_TO: u32 = EXTRA_FIRST + 11;
 const X_BATCH_RENAME: u32 = EXTRA_FIRST + 12;
 const X_PASTE: u32 = EXTRA_FIRST + 13;
+const X_LOCK: u32 = EXTRA_FIRST + 14;
+const X_UNLOCK: u32 = EXTRA_FIRST + 15;
+const X_CHANGE_PW: u32 = EXTRA_FIRST + 16;
+const X_SHARE: u32 = EXTRA_FIRST + 17;
 const X_VIEW: u32 = EXTRA_FIRST + 0x100;
 const X_SORT: u32 = EXTRA_FIRST + 0x200;
 
@@ -126,6 +130,7 @@ impl ExplorerApp {
                 Action::Refresh => {
                     self.icons.clear_items();
                     self.nav.children.clear();
+                    self.nav.archives.clear();
                     self.subdir_cache.clear();
                     self.refresh_drives();
                     self.tab_mut().refresh(&ctx);
@@ -221,6 +226,7 @@ impl ExplorerApp {
                     }
                 }
                 Action::Undo => self.undo(),
+                Action::OrganizeDownloads(on) => self.set_organize(on),
                 Action::SelectAll => self.tab_mut().select_all(),
                 Action::InvertSelection => self.tab_mut().invert_selection(),
                 Action::ContextMenu(target) => self.context_menu(target),
@@ -662,6 +668,15 @@ impl ExplorerApp {
                     extras.push(MenuItem::item(X_TERMINAL, "Open in Terminal"));
                 }
             }
+            extras.push(MenuItem::item(X_SHARE, "Share to phone…"));
+            if all_dirs && paths.len() == 1 {
+                if eio_vault::is_locked(&paths[0]) {
+                    extras.push(MenuItem::item(X_UNLOCK, "Unlock…"));
+                    extras.push(MenuItem::item(X_CHANGE_PW, "Change password…"));
+                } else {
+                    extras.push(MenuItem::item(X_LOCK, "Lock with password…"));
+                }
+            }
             extras.push(MenuItem::item(X_COPY_TO, "Copy to folder…"));
             extras.push(MenuItem::item(X_MOVE_TO, "Move to folder…"));
             if paths.len() > 1 {
@@ -740,6 +755,10 @@ impl ExplorerApp {
 
     fn menu_extra(&mut self, id: u32, paths: &[PathBuf], background: Option<&Path>) {
         match id {
+            X_LOCK => self.ask_lock(paths[0].clone()),
+            X_UNLOCK => self.navigate(Location::Path(paths[0].clone()), None),
+            X_CHANGE_PW => self.ask_change_password(paths[0].clone()),
+            X_SHARE => self.open_phone_share(paths.to_vec()),
             X_NEW_TAB => {
                 for p in paths {
                     self.open_tab(Location::Path(p.clone()));

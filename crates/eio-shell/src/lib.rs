@@ -10,6 +10,7 @@ pub mod menu;
 pub mod ops;
 mod pidl;
 pub mod setup;
+pub mod video;
 
 use std::cell::Cell;
 use std::collections::HashMap;

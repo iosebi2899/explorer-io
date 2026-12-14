@@ -17,8 +17,10 @@ use crate::settings::Settings;
 use crate::tab::Tab;
 use crate::{glyph, theme};
 
-const ROW_H: f32 = 26.0;
-const HEADER_H: f32 = 28.0;
+const ROW_H: f32 = 34.0;
+const HEADER_H: f32 = 34.0;
+/// Icon / thumbnail size in Details, List and Small icons.
+const LIST_ICON: f32 = 22.0;
 const FULL_UV: Rect = Rect { min: pos2(0.0, 0.0), max: pos2(1.0, 1.0) };
 
 /// Shared state the views need besides the tab.
@@ -32,7 +34,11 @@ struct ViewCtx<'a> {
 
 /// Lay out text truncated with an ellipsis after `rows` lines.
 pub fn galley(ui: &Ui, text: &str, size: f32, color: Color32, width: f32, rows: usize, center: bool) -> Arc<Galley> {
-    let mut job = LayoutJob::single_section(text.to_owned(), TextFormat::simple(FontId::proportional(size), color));
+    galley_font(ui, text, FontId::proportional(size), color, width, rows, center)
+}
+
+pub fn galley_font(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32, rows: usize, center: bool) -> Arc<Galley> {
+    let mut job = LayoutJob::single_section(text.to_owned(), TextFormat::simple(font, color));
     job.wrap = TextWrapping { max_width: width.max(1.0), max_rows: rows, break_anywhere: rows == 1, overflow_character: Some('…') };
     if center {
         job.halign = Align::Center;
@@ -49,7 +55,7 @@ fn paint_fitted(ui: &Ui, tex: &egui::TextureHandle, rect: Rect, tint: Color32) {
 }
 
 pub fn content(app: &mut ExplorerApp, ctx: &egui::Context) {
-    let frame = Frame::none().fill(theme::BG).inner_margin(Margin { left: 4.0, right: 0.0, top: 2.0, bottom: 0.0 });
+    let frame = Frame::none().fill(theme::BG).inner_margin(Margin { left: 8.0, right: 8.0, top: 4.0, bottom: 0.0 });
     egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
         let Some(other) = app.other_index() else {
             pane(app, ui, app.active);
@@ -104,7 +110,8 @@ pub fn content(app: &mut ExplorerApp, ctx: &egui::Context) {
 
 /// One folder view: the tab at `idx`.
 fn pane(app: &mut ExplorerApp, ui: &mut Ui, idx: usize) {
-    let ExplorerApp { tabs, icons, actions, settings, drives, known, cut, drop, .. } = app;
+    let downloads = app.downloads_dir();
+    let ExplorerApp { tabs, icons, actions, settings, drives, known, cut, drop, vault, .. } = app;
     {
         let tab = &mut tabs[idx];
         let mut vc = ViewCtx { icons, actions, settings, cut, drop };
@@ -116,6 +123,16 @@ fn pane(app: &mut ExplorerApp, ui: &mut Ui, idx: usize) {
                     ui.vertical_centered(|ui| ui.label(RichText::new(format!("Can't open this folder.\n{err}")).color(theme::TEXT_DIM)));
                     return;
                 }
+                // A locked folder shows its unlock screen instead of the vault files.
+                if let Some(dir) = tab.loc.path().filter(|p| eio_vault::is_locked(p)).map(|p| p.to_path_buf()) {
+                    if let Some(pw) = crate::vault_ui::locked_screen(ui, &dir, vault) {
+                        vault.pending_unlock = Some((dir, pw));
+                    }
+                    return;
+                }
+                if downloads.is_some() && tab.loc.path() == downloads.as_deref() {
+                    organize_bar(ui, vc.settings.organize_downloads, vc.actions);
+                }
                 match tab.view_mode {
                     ViewMode::Details => details(ui, tab, &mut vc),
                     _ => grid(ui, tab, &mut vc),
@@ -123,6 +140,38 @@ fn pane(app: &mut ExplorerApp, ui: &mut Ui, idx: usize) {
             }
         });
     }
+}
+
+/// The Downloads "Sort into categories" switch, shown above the file list.
+fn organize_bar(ui: &mut Ui, on: bool, actions: &mut Vec<Action>) {
+    Frame::none()
+        .fill(theme::BG_CARD)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+        .rounding(8.0)
+        .inner_margin(Margin::symmetric(14.0, 8.0))
+        .outer_margin(Margin { left: 0.0, right: 0.0, top: 4.0, bottom: 6.0 })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(glyph::icon(glyph::SORT, 15.0).color(theme::ACCENT));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(RichText::new("Sort into categories").font(crate::fonts::semibold(13.5)));
+                    let hint = if on {
+                        "New downloads go into Images, Videos, Documents… Switch off to put every file back."
+                    } else {
+                        "Moves files into Images, Videos, Documents, Archives, Installers, Music and Other."
+                    };
+                    ui.label(RichText::new(hint).size(12.0).color(theme::TEXT_DIM));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut v = on;
+                    if theme::switch(ui, &mut v).on_hover_text("Sort Downloads into category folders").changed() {
+                        actions.push(Action::OrganizeDownloads(v));
+                    }
+                });
+            });
+        });
 }
 
 fn empty_message(ui: &Ui, rect: Rect, tab: &Tab) {
@@ -262,7 +311,7 @@ fn fit_columns(saved: [f32; 4], avail: f32) -> [f32; 4] {
 
 fn details(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
     const COLS: [SortKey; 4] = [SortKey::Name, SortKey::Modified, SortKey::Type, SortKey::Size];
-    let left_pad = 8.0;
+    let left_pad = 0.0;
     let cols = fit_columns(vc.settings.columns, ui.available_width() - left_pad - 14.0);
 
     // Header: click to sort, drag the edges to resize.
@@ -273,15 +322,18 @@ fn details(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
         let r = Rect::from_min_size(pos2(x, hrect.top()), vec2(w, HEADER_H));
         let resp = ui.interact(r, ui.id().with(("hdr", ci)), Sense::click());
         if resp.hovered() {
-            ui.painter().rect_filled(r, 4.0, theme::hover());
+            ui.painter().rect_filled(r.shrink2(vec2(0.0, 3.0)), 6.0, theme::hover());
         }
         let right = *key == SortKey::Size;
-        let label_pos = if right { pos2(r.right() - 10.0, r.center().y) } else { pos2(r.left() + 8.0, r.center().y) };
+        let sorted = tab.sort == *key;
+        let color = if sorted { theme::TEXT } else { theme::TEXT_DIM };
+        let label_pos = if right { pos2(r.right() - 12.0, r.center().y) } else { pos2(r.left() + 12.0, r.center().y) };
         let align = if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-        ui.painter().text(label_pos, align, key.label(), FontId::proportional(13.0), theme::TEXT_DIM);
-        if tab.sort == *key {
-            let g = if tab.sort_ascending { glyph::CHEVRON_UP } else { glyph::CHEVRON_DOWN };
-            ui.painter().text(pos2(r.center().x, r.top() + 5.0), Align2::CENTER_CENTER, g, glyph::font(8.0), theme::TEXT_DIM);
+        let lr = ui.painter().text(label_pos, align, key.label(), FontId::proportional(12.0), color);
+        if sorted {
+            let g = if tab.sort_ascending { glyph::UP } else { glyph::DOWN };
+            let ax = if right { lr.left() - 10.0 } else { lr.right() + 10.0 };
+            ui.painter().text(pos2(ax, r.center().y), Align2::CENTER_CENTER, g, glyph::font(10.0), theme::ACCENT);
         }
         if resp.clicked() {
             vc.actions.push(Action::SortBy(*key));
@@ -294,9 +346,9 @@ fn details(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
         if drag.dragged() {
             vc.settings.columns[ci] = (w + drag.drag_delta().x).max(50.0);
         }
-        ui.painter().vline(r.right(), r.y_range().shrink(6.0), Stroke::new(1.0_f32, theme::BORDER));
         x += w;
     }
+    ui.painter().hline(hrect.x_range(), hrect.bottom() - 0.5, Stroke::new(1.0_f32, theme::BORDER));
 
     let body = ui.available_rect_before_wrap();
     let bg = ui.interact(body, ui.id().with("bg"), Sense::click());
@@ -310,7 +362,8 @@ fn details(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
         }
     }
 
-    let px = (16.0 * ui.ctx().pixels_per_point()).round() as u32;
+    // 22 px so image and video thumbnails are recognisable in a 34 px row.
+    let px = (LIST_ICON * ui.ctx().pixels_per_point()).round() as u32;
     let show_ext = vc.settings.show_extensions;
     let mut area = ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false);
     if let Some(off) = tab.pending_scroll.take() {
@@ -326,19 +379,20 @@ fn details(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
                 let renaming = tab.renaming.as_ref().is_some_and(|r| r.name == e.name);
                 let selected = tab.selected.contains(&e.name);
                 let p = ui.painter();
-                let row = rect.shrink2(vec2(2.0, 1.0));
-                p.rect_filled(row, 4.0, item_fill(selected, resp.hovered()));
+                let row = rect.shrink2(vec2(0.0, 1.0));
+                p.rect_filled(row, 6.0, item_fill(selected, resp.hovered()));
                 if tab.cursor == Some(i) && !selected {
-                    p.rect_stroke(row, 4.0, Stroke::new(1.0_f32, theme::BORDER));
+                    p.rect_stroke(row, 6.0, Stroke::new(1.0_f32, theme::BORDER_STRONG));
                 }
                 let faded = e.is_hidden() || vc.cut.contains(&e.path);
                 let text_color = if faded { theme::TEXT_DIM } else { theme::TEXT };
+                let dim = if selected { theme::SELECTION_TEXT_DIM } else { theme::TEXT_DIM };
                 let mut x = rect.left() + left_pad;
                 let cy = rect.center().y;
 
                 // Name with icon.
-                let icon_rect = Rect::from_center_size(pos2(x + 16.0, cy), vec2(16.0, 16.0));
-                match vc.icons.for_entry(e, px, false) {
+                let icon_rect = Rect::from_center_size(pos2(x + 20.0, cy), vec2(LIST_ICON, LIST_ICON));
+                match vc.icons.for_entry(e, px, true) {
                     Some(t) => paint_fitted(ui, &t, icon_rect, if faded { Color32::from_white_alpha(120) } else { Color32::WHITE }),
                     None => {
                         let g = if e.is_dir { glyph::FOLDER } else { glyph::DOCUMENT };
@@ -346,28 +400,29 @@ fn details(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
                     }
                 }
                 if !renaming {
-                    let g = galley(ui, e.display_name(show_ext), 13.5, text_color, cols[0] - 36.0, 1, false);
-                    p.galley(pos2(x + 30.0, cy - g.size().y / 2.0), g, text_color);
+                    let font = if selected { crate::fonts::semibold(13.5) } else { FontId::proportional(13.5) };
+                    let g = galley_font(ui, e.display_name(show_ext), font, text_color, cols[0] - 44.0, 1, false);
+                    p.galley(pos2(x + 38.0, cy - g.size().y / 2.0), g, text_color);
                 }
                 x += cols[0];
 
-                let g = galley(ui, &e.modified_text, 13.0, theme::TEXT_DIM, cols[1] - 16.0, 1, false);
-                p.galley(pos2(x + 8.0, cy - g.size().y / 2.0), g, theme::TEXT_DIM);
+                let g = galley(ui, &e.modified_text, 13.0, dim, cols[1] - 24.0, 1, false);
+                p.galley(pos2(x + 12.0, cy - g.size().y / 2.0), g, dim);
                 x += cols[1];
 
-                let g = galley(ui, &e.type_name, 13.0, theme::TEXT_DIM, cols[2] - 16.0, 1, false);
-                p.galley(pos2(x + 8.0, cy - g.size().y / 2.0), g, theme::TEXT_DIM);
+                let g = galley(ui, &e.type_name, 13.0, dim, cols[2] - 24.0, 1, false);
+                p.galley(pos2(x + 12.0, cy - g.size().y / 2.0), g, dim);
                 x += cols[2];
 
                 // Folders show a size once it has been calculated (Ctrl+Shift+S).
                 if !e.is_dir || e.size > 0 {
-                    p.text(pos2(x + cols[3] - 10.0, cy), Align2::RIGHT_CENTER, eio_core::format_size_kb(e.size), FontId::proportional(13.0), theme::TEXT_DIM);
+                    p.text(pos2(x + cols[3] - 12.0, cy), Align2::RIGHT_CENTER, eio_core::format_size_kb(e.size), FontId::proportional(13.0), dim);
                 }
                 (e.path.clone(), e.is_dir, renaming)
             };
             drop_zone(ui, rect, &path, is_dir, vc.drop);
             if renaming {
-                let r = Rect::from_min_max(pos2(rect.left() + left_pad + 26.0, rect.top() + 1.0), pos2(rect.left() + left_pad + cols[0] - 4.0, rect.bottom() - 1.0));
+                let r = Rect::from_min_max(pos2(rect.left() + left_pad + 34.0, rect.top() + 3.0), pos2(rect.left() + left_pad + cols[0] - 4.0, rect.bottom() - 3.0));
                 rename_editor(ui, tab, r, path, is_dir, vc.actions);
             }
             item_interact(ui, tab, i, &resp, vc);
@@ -388,8 +443,8 @@ fn grid(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
         ViewMode::ExtraLargeIcons => (256.0, vec2(280.0, 304.0), false),
         ViewMode::LargeIcons => (96.0, vec2(128.0, 146.0), false),
         ViewMode::MediumIcons => (48.0, vec2(96.0, 96.0), false),
-        ViewMode::SmallIcons => (16.0, vec2(220.0, ROW_H), true),
-        ViewMode::List | ViewMode::Details => (16.0, vec2(280.0, ROW_H), true),
+        ViewMode::SmallIcons => (LIST_ICON, vec2(220.0, ROW_H), true),
+        ViewMode::List | ViewMode::Details => (LIST_ICON, vec2(280.0, ROW_H), true),
     };
     let width = (ui.available_width() - 16.0).max(cell.x);
     let cols = ((width / cell.x) as usize).max(1);
@@ -412,7 +467,7 @@ fn grid(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
     }
 
     let px = (icon * ui.ctx().pixels_per_point()).round() as u32;
-    let thumbs = icon >= 48.0;
+    let thumbs = true;
     let show_ext = vc.settings.show_extensions;
     let mut area = ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false);
     if let Some(off) = tab.pending_scroll.take() {
@@ -434,15 +489,15 @@ fn grid(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
                     let renaming = tab.renaming.as_ref().is_some_and(|r| r.name == e.name);
                     let selected = tab.selected.contains(&e.name);
                     let p = ui.painter();
-                    p.rect_filled(rect, 4.0, item_fill(selected, resp.hovered()));
+                    p.rect_filled(rect, 6.0, item_fill(selected, resp.hovered()));
                     if tab.cursor == Some(i) && !selected {
-                        p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, theme::BORDER));
+                        p.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, theme::BORDER_STRONG));
                     }
                     let faded = e.is_hidden() || vc.cut.contains(&e.path);
                     let tint = if faded { Color32::from_white_alpha(120) } else { Color32::WHITE };
                     let text_color = if faded { theme::TEXT_DIM } else { theme::TEXT };
                     let icon_rect = if beside {
-                        Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(icon, icon))
+                        Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(icon, icon))
                     } else {
                         Rect::from_center_size(pos2(rect.center().x, rect.top() + 6.0 + icon / 2.0), vec2(icon, icon))
                     };
@@ -456,8 +511,8 @@ fn grid(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
                     let name = e.display_name(show_ext);
                     if !renaming {
                         if beside {
-                            let g = galley(ui, name, 13.5, text_color, rect.width() - 36.0, 1, false);
-                            p.galley(pos2(rect.left() + 30.0, rect.center().y - g.size().y / 2.0), g, text_color);
+                            let g = galley(ui, name, 13.5, text_color, rect.width() - 44.0, 1, false);
+                            p.galley(pos2(rect.left() + 38.0, rect.center().y - g.size().y / 2.0), g, text_color);
                         } else {
                             let g = galley(ui, name, 13.0, text_color, rect.width() - 8.0, 2, true);
                             p.galley(pos2(rect.center().x, icon_rect.bottom() + 6.0), g, text_color);
@@ -468,7 +523,7 @@ fn grid(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
                 drop_zone(ui, rect, &path, is_dir, vc.drop);
                 if renaming {
                     let r = if beside {
-                        Rect::from_min_max(pos2(rect.left() + 26.0, rect.top()), rect.max)
+                        Rect::from_min_max(pos2(rect.left() + 34.0, rect.top()), rect.max)
                     } else {
                         Rect::from_min_size(pos2(rect.left() + 2.0, label_top), vec2(rect.width() - 4.0, 24.0))
                     };
@@ -489,85 +544,111 @@ fn grid(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
 
 fn this_pc(ui: &mut Ui, drives: &[eio_shell::DriveInfo], known: &[(eio_shell::KnownFolder, PathBuf)], vc: &mut ViewCtx) {
     let ppp = ui.ctx().pixels_per_point();
+    let sel: Option<PathBuf> = ui.ctx().data(|d| d.get_temp(egui::Id::new("pc_sel")));
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.label(RichText::new("Folders").size(15.0).strong());
-        });
-        ui.add_space(6.0);
-        let sel: Option<PathBuf> = ui.ctx().data(|d| d.get_temp(egui::Id::new("pc_sel")));
-        tile_row(ui, |ui| {
-            for (k, path) in known {
-                let (rect, resp) = ui.allocate_exact_size(vec2(220.0, 56.0), Sense::click());
-                ui.painter().rect_filled(rect, 6.0, item_fill(sel.as_ref() == Some(path), resp.hovered()));
-                drop_zone(ui, rect, path, true, vc.drop);
-                let icon_rect = Rect::from_center_size(pos2(rect.left() + 28.0, rect.center().y), vec2(32.0, 32.0));
-                match vc.icons.for_path(path, (32.0 * ppp).round() as u32) {
-                    Some(t) => paint_fitted(ui, &t, icon_rect, Color32::WHITE),
-                    None => {
-                        ui.painter().text(icon_rect.center(), Align2::CENTER_CENTER, glyph::for_known(*k), glyph::font(24.0), theme::ACCENT);
-                    }
-                }
-                ui.painter().text(pos2(rect.left() + 56.0, rect.center().y), Align2::LEFT_CENTER, k.label(), FontId::proportional(14.0), theme::TEXT);
-                tile_actions(ui, &resp, path, vc.actions);
-            }
-        });
-
-        ui.add_space(18.0);
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.label(RichText::new("Devices and drives").size(15.0).strong());
-        });
-        ui.add_space(6.0);
-        tile_row(ui, |ui| {
+        Frame::none().inner_margin(Margin::same(20.0)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
+            section_title(ui, "Drives", drives.len());
             if drives.is_empty() {
                 ui.weak("Loading drives…");
             }
-            for d in drives {
-                let (rect, resp) = ui.allocate_exact_size(vec2(300.0, 76.0), Sense::click());
-                ui.painter().rect_filled(rect, 6.0, item_fill(sel.as_ref() == Some(&d.root), resp.hovered()));
+            card_grid(ui, 280.0, 96.0, drives.len(), |ui, i, rect| {
+                let d = &drives[i];
+                let resp = ui.interact(rect, ui.id().with(("drive", i)), Sense::click());
+                card_bg(ui, rect, sel.as_ref() == Some(&d.root), resp.hovered());
                 drop_zone(ui, rect, &d.root, true, vc.drop);
                 let p = ui.painter();
-                let icon_rect = Rect::from_center_size(pos2(rect.left() + 34.0, rect.center().y), vec2(48.0, 48.0));
-                match vc.icons.for_path(&d.root, (48.0 * ppp).round() as u32) {
-                    Some(t) => paint_fitted(ui, &t, icon_rect, Color32::WHITE),
+                let inner = rect.shrink2(vec2(16.0, 14.0));
+                let ib = Rect::from_min_size(inner.min, vec2(40.0, 40.0));
+                p.rect_filled(ib, 8.0, Color32::from_rgb(0x26, 0x26, 0x26));
+                match vc.icons.for_path(&d.root, (28.0 * ppp).round() as u32) {
+                    Some(t) => paint_fitted(ui, &t, ib.shrink(6.0), Color32::WHITE),
                     None => {
-                        p.text(icon_rect.center(), Align2::CENTER_CENTER, glyph::DRIVE, glyph::font(30.0), theme::TEXT_DIM);
+                        p.text(ib.center(), Align2::CENTER_CENTER, glyph::DRIVE, glyph::font(20.0), theme::tint::GREY);
                     }
                 }
-                let tx = rect.left() + 68.0;
-                let tw = rect.right() - tx - 12.0;
-                let g = galley(ui, &d.display, 14.0, theme::TEXT, tw, 1, false);
-                p.galley(pos2(tx, rect.top() + 10.0), g, theme::TEXT);
+                let tx = ib.right() + 12.0;
+                let tw = inner.right() - tx;
+                let (used, used_text) = if d.total > 0 {
+                    let u = 1.0 - d.free as f32 / d.total as f32;
+                    (u, format!("{}% used", (u * 100.0).round() as u32))
+                } else {
+                    (0.0, String::new())
+                };
+                let ut = galley(ui, &used_text, 12.0, theme::TEXT_DIM, 80.0, 1, false);
+                let name_w = tw - ut.size().x - 8.0;
+                let g = galley_font(ui, &d.display, crate::fonts::semibold(14.0), theme::TEXT, name_w, 1, false);
+                p.galley(pos2(tx, ib.top() + 1.0), g, theme::TEXT);
+                p.galley(pos2(inner.right() - ut.size().x, ib.top() + 3.0), ut, theme::TEXT_DIM);
                 if d.total > 0 {
-                    let used = 1.0 - d.free as f32 / d.total as f32;
-                    let bar = Rect::from_min_size(pos2(tx, rect.top() + 34.0), vec2(tw, 6.0));
-                    p.rect_filled(bar, 3.0, Color32::from_gray(0x3c));
-                    let color = if used > 0.9 { Color32::from_rgb(0xe8, 0x11, 0x23) } else { theme::ACCENT };
+                    let bar = Rect::from_min_size(pos2(tx, ib.top() + 24.0), vec2(tw, 6.0));
+                    p.rect_filled(bar, 3.0, Color32::from_rgb(0x33, 0x33, 0x33));
+                    let color = if used > 0.9 { theme::BAD } else { theme::ACCENT };
                     p.rect_filled(Rect::from_min_size(bar.min, vec2(tw * used, 6.0)), 3.0, color);
                     p.text(
-                        pos2(tx, rect.top() + 56.0),
-                        Align2::LEFT_CENTER,
+                        pos2(tx, inner.bottom()),
+                        Align2::LEFT_BOTTOM,
                         format!("{} free of {}", eio_core::format_size(d.free), eio_core::format_size(d.total)),
                         FontId::proportional(12.0),
                         theme::TEXT_DIM,
                     );
                 }
                 tile_actions(ui, &resp, &d.root, vc.actions);
-            }
+            });
+
+            ui.add_space(14.0);
+            section_title(ui, "Folders", known.len());
+            card_grid(ui, 160.0, 48.0, known.len(), |ui, i, rect| {
+                let (k, path) = &known[i];
+                let resp = ui.interact(rect, ui.id().with(("known", i)), Sense::click());
+                card_bg(ui, rect, sel.as_ref() == Some(path), resp.hovered());
+                drop_zone(ui, rect, path, true, vc.drop);
+                let p = ui.painter();
+                p.text(pos2(rect.left() + 26.0, rect.center().y), Align2::CENTER_CENTER, glyph::for_known(*k), glyph::font(17.0), glyph::tint_for_known(*k));
+                let g = galley(ui, k.label(), 13.5, theme::TEXT, rect.width() - 56.0, 1, false);
+                p.galley(pos2(rect.left() + 46.0, rect.center().y - g.size().y / 2.0), g, theme::TEXT);
+                tile_actions(ui, &resp.on_hover_text(path.display().to_string()), path, vc.actions);
+            });
         });
     });
 }
 
-/// Tiles that wrap onto new rows, all rows starting at the same indent.
-fn tile_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::none().inner_margin(egui::Margin { left: 8.0, right: 8.0, top: 0.0, bottom: 0.0 }).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            add(ui);
-        });
+fn section_title(ui: &mut Ui, title: &str, count: usize) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new(title).font(crate::fonts::semibold(13.5)).color(theme::TEXT));
+        ui.label(RichText::new(count.to_string()).size(12.5).color(theme::TEXT_DIM));
     });
+}
+
+fn card_bg(ui: &Ui, rect: Rect, selected: bool, hovered: bool) {
+    let fill = if selected {
+        theme::SELECTION
+    } else if hovered {
+        Color32::from_rgb(0x26, 0x26, 0x26)
+    } else {
+        theme::BG_CARD
+    };
+    let stroke = if selected { theme::ACCENT } else { theme::BORDER };
+    ui.painter().rect(rect, 8.0, fill, Stroke::new(1.0_f32, stroke));
+}
+
+/// A responsive grid like CSS `repeat(auto-fill, minmax(min_w, 1fr))` with 12 px gaps.
+fn card_grid(ui: &mut Ui, min_w: f32, h: f32, n: usize, mut cell: impl FnMut(&mut Ui, usize, Rect)) {
+    if n == 0 {
+        return;
+    }
+    let gap = 12.0;
+    let width = ui.available_width();
+    let cols = (((width + gap) / (min_w + gap)) as usize).clamp(1, n);
+    let w = (width - gap * (cols as f32 - 1.0)) / cols as f32;
+    let rows = n.div_ceil(cols);
+    let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * h + (rows as f32 - 1.0) * gap), Sense::hover());
+    for i in 0..n {
+        let (r, c) = (i / cols, i % cols);
+        let rect = Rect::from_min_size(pos2(area.left() + c as f32 * (w + gap), area.top() + r as f32 * (h + gap)), vec2(w, h));
+        cell(ui, i, rect);
+    }
 }
 
 /// Click selects a tile, double-click opens it (like files and folders).

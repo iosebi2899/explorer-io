@@ -1,4 +1,4 @@
-//! Command palette (Ctrl+Shift+P / F1): one box that finds commands, places
+//! Command palette (` / F1): one box that finds commands, places
 //! (known folders, drives) and the items in the current folder by fuzzy
 //! matching. Up/Down pick, Enter runs, Esc closes.
 
@@ -85,6 +85,14 @@ fn commands() -> Vec<CmdDef> {
         ("Quick Look", "Space", glyph::PREVIEW, Cmd(|a| a.quicklook.toggle())),
         ("Toggle preview pane", "Alt+P", glyph::PREVIEW, Cmd(|a| a.settings.show_preview = !a.settings.show_preview)),
         ("Toggle dual pane", "Ctrl+\\", glyph::VIEW_ICONS, Cmd(|a| a.toggle_split())),
+        ("Share to phone (QR code / Quick Share)", "", glyph::PHONE, Cmd(|a| a.open_phone_share(a.tab().selected_paths()))),
+        ("Lock folder with password", "", glyph::LOCK, Cmd(|a| {
+            let sel = a.tab().selected_paths();
+            match sel.first().filter(|p| p.is_dir()).cloned().or_else(|| a.tab().loc.path().map(|p| p.to_path_buf())) {
+                Some(d) => a.ask_lock(d),
+                None => a.toast("Select a folder to lock.", true),
+            }
+        })),
         ("Switch pane", "Tab", glyph::VIEW_ICONS, Cmd(|a| a.switch_pane())),
         ("Copy selection to other pane", "Shift+F5", glyph::COPY, Cmd(|a| a.to_other_pane(true))),
         ("Move selection to other pane", "Shift+F6", glyph::CUT, Cmd(|a| a.to_other_pane(false))),
@@ -209,7 +217,7 @@ pub fn show(app: &mut ExplorerApp, ctx: &egui::Context) {
 
     let (mut close, mut run) = (false, None);
     ctx.input_mut(|i| {
-        if i.consume_key(Modifiers::NONE, Key::Escape) {
+        if take_toggle_key(i) || i.consume_key(Modifiers::NONE, Key::Escape) {
             close = true;
         }
         if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
@@ -309,4 +317,23 @@ mod tests {
         assert!(score("Refresh", "xyz").is_none());
         assert!(score("New tab", "new").unwrap() > score("Renew", "new").unwrap());
     }
+}
+
+/// The key left of 1, under Esc, found by its position so it works in every
+/// keyboard layout (` in English, „ in Georgian, ё in Russian…). When it is
+/// pressed (no Ctrl/Alt), its key event and the character it typed are
+/// removed so nothing else sees them.
+pub fn take_toggle_key(i: &mut egui::InputState) -> bool {
+    let hit = i.events.iter().any(|e| {
+        matches!(e, egui::Event::Key { physical_key: Some(Key::Backtick), pressed: true, modifiers, .. }
+            if !modifiers.ctrl && !modifiers.alt && !modifiers.command)
+    });
+    if hit {
+        i.events.retain(|e| match e {
+            egui::Event::Key { physical_key: Some(Key::Backtick), .. } => false,
+            egui::Event::Text(_) => false,
+            _ => true,
+        });
+    }
+    hit
 }
