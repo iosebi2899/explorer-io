@@ -3,6 +3,15 @@
 //! Everything that touches COM or Win32 lives here so the rest of the
 //! application can stay plain Rust.
 
+pub mod clipboard;
+pub mod dnd;
+pub mod hook;
+pub mod menu;
+pub mod ops;
+mod pidl;
+pub mod setup;
+pub mod video;
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -86,6 +95,54 @@ pub fn shell_image(path: &Path, size: u32, icon_only: bool) -> Option<Rgba> {
         let image = hbitmap_to_rgba(bitmap);
         let _ = DeleteObject(HGDIOBJ(bitmap.0));
         image
+    }
+}
+
+/// The generic icon for a file type (or a folder), for items that do not
+/// exist on disk, such as files inside archives. 16 px or 32 px.
+pub fn type_icon(ext: &str, is_dir: bool, large: bool) -> Option<Rgba> {
+    use windows::Win32::UI::Shell::{SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON};
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+    ensure_com();
+    let (probe, attrs) = if is_dir {
+        ("folder".to_string(), FILE_ATTRIBUTE_DIRECTORY)
+    } else {
+        (format!("file.{ext}"), FILE_ATTRIBUTE_NORMAL)
+    };
+    let w = wide(&probe);
+    let mut info = SHFILEINFOW::default();
+    let size_flag = if large { SHGFI_LARGEICON } else { SHGFI_SMALLICON };
+    unsafe {
+        let ok = SHGetFileInfoW(
+            PCWSTR(w.as_ptr()),
+            attrs,
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | size_flag | SHGFI_USEFILEATTRIBUTES,
+        );
+        if ok == 0 || info.hIcon.is_invalid() {
+            return None;
+        }
+        let mut ii = ICONINFO::default();
+        let result = if GetIconInfo(info.hIcon, &mut ii).is_ok() {
+            let img = hbitmap_to_rgba(ii.hbmColor);
+            let _ = DeleteObject(HGDIOBJ(ii.hbmColor.0));
+            let _ = DeleteObject(HGDIOBJ(ii.hbmMask.0));
+            img
+        } else {
+            None
+        };
+        let _ = DestroyIcon(info.hIcon);
+        // Icon bitmaps carry straight alpha; the UI expects premultiplied.
+        result.map(|mut img| {
+            for p in img.pixels.chunks_exact_mut(4) {
+                let a = p[3] as u16;
+                for c in &mut p[..3] {
+                    *c = ((*c as u16 * a) / 255) as u8;
+                }
+            }
+            img
+        })
     }
 }
 
@@ -414,6 +471,75 @@ pub fn show_properties(path: &Path) {
     }
 }
 
+/// Make native popup menus (right-click menus) follow dark mode. Uses the
+/// undocumented uxtheme exports that Windows' own apps use; harmless if
+/// they are missing.
+pub fn enable_dark_menus() {
+    use windows::core::{w, PCSTR};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    unsafe {
+        let Ok(lib) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        if let Some(set_mode) = GetProcAddress(lib, PCSTR(135 as *const u8)) {
+            let set_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
+            set_mode(2); // ForceDark
+        }
+        if let Some(flush) = GetProcAddress(lib, PCSTR(136 as *const u8)) {
+            let flush: extern "system" fn() = std::mem::transmute(flush);
+            flush();
+        }
+    }
+}
+
+/// The standard folder picker. Returns `None` if cancelled.
+pub fn pick_folder(hwnd: isize, title: &str, start: Option<&Path>) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS};
+    ensure_com();
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().ok()?;
+        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        let t = wide(title);
+        let _ = dlg.SetTitle(PCWSTR(t.as_ptr()));
+        if let Some(s) = start {
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, windows::Win32::UI::Shell::IShellItem>(&HSTRING::from(s.as_os_str()), None) {
+                let _ = dlg.SetFolder(&item);
+            }
+        }
+        dlg.Show(HWND(hwnd as *mut _)).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.map(PathBuf::from)
+    }
+}
+
+/// The standard open-files dialog (multi-select).
+pub fn pick_files(hwnd: isize, title: &str) -> Option<Vec<PathBuf>> {
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH, FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM};
+    ensure_com();
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().ok()?;
+        dlg.SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM).ok()?;
+        let t = wide(title);
+        let _ = dlg.SetTitle(PCWSTR(t.as_ptr()));
+        dlg.Show(HWND(hwnd as *mut _)).ok()?;
+        let items = dlg.GetResults().ok()?;
+        let mut out = Vec::new();
+        for i in 0..items.GetCount().ok()? {
+            let Ok(item) = items.GetItemAt(i) else { continue };
+            if let Ok(p) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                if let Ok(s) = p.to_string() {
+                    out.push(PathBuf::from(s));
+                }
+                CoTaskMemFree(Some(p.0 as *const _));
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}
+
 /// Target of a `.lnk` shortcut, if it points at a file system path.
 pub fn resolve_shortcut(path: &Path) -> Option<PathBuf> {
     ensure_com();
@@ -426,4 +552,18 @@ pub fn resolve_shortcut(path: &Path) -> Option<PathBuf> {
         let s = from_wide(&buf);
         (!s.is_empty()).then(|| PathBuf::from(s))
     }
+}
+
+/// A plain information message box (used before the main window exists).
+pub fn message_box(title: &str, text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+/// The user's double-click time from Windows settings.
+pub fn double_click_time() -> std::time::Duration {
+    let ms = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    std::time::Duration::from_millis(if ms == 0 { 500 } else { ms as u64 })
 }

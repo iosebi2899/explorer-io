@@ -30,6 +30,8 @@ pub enum IconKey {
     Ext(String, u32),
     /// Icon or thumbnail of one specific item.
     Item(PathBuf, u32, bool),
+    /// Generic type icon for something not on disk (inside an archive).
+    Virtual(String, bool, u32),
 }
 
 impl IconKey {
@@ -76,7 +78,10 @@ impl Icons {
                     }
                     q.pop().unwrap()
                 };
-                let img = eio_shell::shell_image(&job.path, job.px, job.icon_only);
+                let img = match &job.key {
+                    IconKey::Virtual(ext, is_dir, px) => eio_shell::type_icon(ext, *is_dir, *px > 16),
+                    _ => eio_shell::shell_image(&job.path, job.px, job.icon_only),
+                };
                 if tx.send((job.key, img)).is_err() {
                     return;
                 }
@@ -119,8 +124,18 @@ impl Icons {
 
     /// Icon (or thumbnail, when `thumbs` and the type supports it) for an entry.
     pub fn for_entry(&mut self, e: &Entry, px: u32, thumbs: bool) -> Option<TextureHandle> {
+        if e.inner.is_some() {
+            let key = IconKey::Virtual(e.ext.clone(), e.is_dir, px.min(32));
+            return self.request(key, &e.path, px, true);
+        }
         if e.is_dir {
-            return self.request(IconKey::Item(e.path.clone(), px, false), &e.path, px, true);
+            let key = IconKey::Item(e.path.clone(), px, false);
+            // A folder whose own icon failed to load (busy, briefly locked)
+            // gets the standard folder icon rather than an outline.
+            if let Some(Slot::Failed) = self.slots.get(&key) {
+                return self.request(IconKey::Virtual(String::new(), true, px.min(32)), &e.path, px, true);
+            }
+            return self.request(key, &e.path, px, true);
         }
         let ext = e.ext.as_str();
         if thumbs && THUMB_EXTS.contains(&ext) {
@@ -156,6 +171,6 @@ impl Icons {
     /// Forget everything (F5), so changed icons and thumbnails reload.
     pub fn clear_items(&mut self) {
         self.on_navigate();
-        self.slots.retain(|k, s| matches!(k, IconKey::Ext(..)) || matches!(s, Slot::Pending));
+        self.slots.retain(|k, s| matches!(k, IconKey::Ext(..) | IconKey::Virtual(..)) || matches!(s, Slot::Pending));
     }
 }

@@ -1,15 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["crates/eio-shell", "crates/eio-core", "crates/explorer-io"]
+members = ["crates/eio-shell", "crates/eio-core", "crates/explorer-io", "crates/eio-archive", "crates/eio-vault", "crates/eio-share"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
 eio-shell = { path = "crates/eio-shell" }
 eio-core = { path = "crates/eio-core" }
+eio-vault = { path = "crates/eio-vault" }
+eio-share = { path = "crates/eio-share" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -27,7 +29,22 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_Media_MediaFoundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
 ] }
+raw-window-handle = "0.6"
+notify = "6"
+regex = "1"
 
 # Keep dependencies optimised even in debug builds so the UI stays smooth.
 [profile.dev.package."*"]

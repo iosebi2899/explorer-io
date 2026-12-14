@@ -20,13 +20,26 @@ pub const ATTR_REPARSE: u32 = 0x400;
 pub enum Location {
     ThisPc,
     Path(PathBuf),
+    /// A folder inside an archive file; `inner` is '/'-separated, "" = root.
+    Archive { file: PathBuf, inner: String },
+    /// Search results: everything under `root` whose name matches `query`.
+    Search { root: PathBuf, query: String },
 }
 
 impl Location {
+    /// The real file-system folder, if this is one.
     pub fn path(&self) -> Option<&Path> {
         match self {
             Location::Path(p) => Some(p),
-            Location::ThisPc => None,
+            _ => None,
+        }
+    }
+
+    /// The archive file, if browsing inside one.
+    pub fn archive(&self) -> Option<(&Path, &str)> {
+        match self {
+            Location::Archive { file, inner } => Some((file, inner)),
+            _ => None,
         }
     }
 
@@ -34,6 +47,12 @@ impl Location {
     pub fn parent(&self) -> Option<Location> {
         match self {
             Location::ThisPc => None,
+            Location::Search { root, .. } => Some(Location::Path(root.clone())),
+            Location::Archive { file, inner } => Some(match inner.rsplit_once('/') {
+                Some((up, _)) => Location::Archive { file: file.clone(), inner: up.to_string() },
+                None if inner.is_empty() => Location::Path(file.parent()?.to_path_buf()),
+                None => Location::Archive { file: file.clone(), inner: String::new() },
+            }),
             Location::Path(p) => match p.parent() {
                 Some(parent) if parent != p && !parent.as_os_str().is_empty() => {
                     Some(Location::Path(parent.to_path_buf()))
@@ -141,6 +160,43 @@ pub struct Entry {
     pub ext: String,
     pub type_name: Arc<str>,
     pub modified_text: String,
+    /// For items inside an archive: the entry path ('/'-separated). Their
+    /// `path` is then virtual (`archive.zip\dir\file`) and does not exist.
+    pub inner: Option<String>,
+    /// Compressed size inside an archive (0 if unknown or not archived).
+    pub packed: u64,
+}
+
+impl Entry {
+    /// An item inside an archive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn archived(archive: &Path, inner: &str, is_dir: bool, size: u64, packed: u64, modified: Option<SystemTime>, encrypted: bool) -> Self {
+        let name = inner.rsplit('/').next().unwrap_or(inner).to_string();
+        let ext = if is_dir {
+            String::new()
+        } else {
+            Path::new(&name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+        };
+        let mut path = archive.to_path_buf();
+        for part in inner.split('/') {
+            path.push(part);
+        }
+        Entry {
+            wide: name.encode_utf16().chain(Some(0)).collect(),
+            path,
+            is_dir,
+            size,
+            modified_text: modified.map(eio_shell::format_time).unwrap_or_default(),
+            modified,
+            created: None,
+            attrs: if is_dir { ATTR_DIRECTORY } else { 0 } | if encrypted { ATTR_READONLY } else { 0 },
+            type_name: eio_shell::type_name(&ext, is_dir),
+            ext,
+            name,
+            inner: Some(inner.to_string()),
+            packed,
+        }
+    }
 }
 
 impl Entry {
@@ -173,6 +229,14 @@ pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
     for de in std::fs::read_dir(dir)? {
         let Ok(de) = de else { continue };
         let name = de.file_name().to_string_lossy().into_owned();
+        out.push(entry_from(&de, name));
+    }
+    Ok(out)
+}
+
+/// Build an entry from a directory enumeration result, shown as `name`.
+fn entry_from(de: &std::fs::DirEntry, name: String) -> Entry {
+    {
         let md = de.metadata().ok();
         let attrs = md.as_ref().map_or(0, |m| m.file_attributes());
         let is_dir = attrs & ATTR_DIRECTORY != 0;
@@ -185,7 +249,7 @@ pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
                 .unwrap_or_default()
         };
         let modified = md.as_ref().and_then(|m| m.modified().ok());
-        out.push(Entry {
+        Entry {
             wide: name.encode_utf16().chain(Some(0)).collect(),
             path: de.path(),
             size: if is_dir { 0 } else { md.as_ref().map_or(0, |m| m.len()) },
@@ -197,9 +261,10 @@ pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
             is_dir,
             ext,
             name,
-        });
+            inner: None,
+            packed: 0,
+        }
     }
-    Ok(out)
 }
 
 /// Sub-folders of `dir`, naturally sorted: used by the navigation tree and
@@ -317,6 +382,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn query_matching() {
+        let q = Query::parse("*.TXT");
+        assert!(q.matches("notes.txt"));
+        assert!(!q.matches("notes.txt.bak"));
+        let q = Query::parse("rep 2024");
+        assert!(q.matches("Report-2024-final.pdf"));
+        assert!(!q.matches("Report-2023.pdf"));
+        let q = Query::parse("im?ge*");
+        assert!(q.matches("image01.png"));
+        assert!(!q.matches("my image.png"));
+        assert!(Query::parse("   ").is_empty());
+    }
+    #[test]
     fn sizes() {
         assert_eq!(format_size_kb(0), "0 KB");
         assert_eq!(format_size_kb(1), "1 KB");
@@ -345,5 +423,118 @@ mod tests {
         std::env::set_var("EIO_TEST", "x");
         assert_eq!(expand_env("%EIO_TEST%\\y"), "x\\y");
         assert_eq!(expand_env("100%"), "100%");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------
+
+/// A parsed search query: space-separated terms that must all match the
+/// name (case-insensitive). A term with * or ? is a wildcard pattern
+/// for the whole name; any other term matches anywhere in it.
+pub struct Query {
+    terms: Vec<Term>,
+}
+
+enum Term {
+    Contains(String),
+    Wildcard(Vec<char>),
+}
+
+impl Query {
+    pub fn parse(q: &str) -> Self {
+        let terms = q
+            .split_whitespace()
+            .map(|t| {
+                let t = t.to_lowercase();
+                if t.contains('*') || t.contains('?') {
+                    Term::Wildcard(t.chars().collect())
+                } else {
+                    Term::Contains(t)
+                }
+            })
+            .collect();
+        Self { terms }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        let lower = name.to_lowercase();
+        let chars: Vec<char> = lower.chars().collect();
+        self.terms.iter().all(|t| match t {
+            Term::Contains(s) => lower.contains(s.as_str()),
+            Term::Wildcard(p) => wildcard(p, &chars),
+        })
+    }
+}
+
+/// * = any run, ? = any one character.
+fn wildcard(p: &[char], s: &[char]) -> bool {
+    let (mut pi, mut si) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = si;
+            pi += 1;
+        } else if let Some(st) = star {
+            pi = st + 1;
+            mark += 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+/// Walk everything under `root` and report matches in batches through
+/// `emit` (return false from it to stop). Results are named by their path
+/// relative to `root`, so names stay unique and show where items are.
+/// Hidden and system items are skipped unless `include_hidden`; junctions
+/// and symlinked folders are not followed.
+pub fn search(root: &Path, query: &Query, include_hidden: bool, cancel: &std::sync::atomic::AtomicBool, mut emit: impl FnMut(Vec<Entry>) -> bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
+    let mut stack = vec![root.to_path_buf()];
+    let mut batch = Vec::new();
+    let mut last = Instant::now();
+    while let Some(dir) = stack.pop() {
+        if cancel.load(Relaxed) {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for de in rd.flatten() {
+            let Ok(md) = de.metadata() else { continue };
+            let attrs = md.file_attributes();
+            if !include_hidden && attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0 {
+                continue;
+            }
+            let name = de.file_name().to_string_lossy().into_owned();
+            let is_dir = attrs & ATTR_DIRECTORY != 0;
+            if is_dir && attrs & ATTR_REPARSE == 0 {
+                stack.push(de.path());
+            }
+            if query.matches(&name) {
+                let rel = de.path().strip_prefix(root).map(|r| r.to_string_lossy().into_owned()).unwrap_or(name);
+                batch.push(entry_from(&de, rel));
+            }
+        }
+        if !batch.is_empty() && (batch.len() >= 500 || last.elapsed() > Duration::from_millis(150)) {
+            if !emit(std::mem::take(&mut batch)) {
+                return;
+            }
+            last = Instant::now();
+        }
+    }
+    if !batch.is_empty() {
+        emit(batch);
     }
 }
