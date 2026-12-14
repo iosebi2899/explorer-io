@@ -28,6 +28,11 @@ Requires Rust (stable, MSVC) and the Visual Studio C++ Build Tools.
 | Alt+Left / Backspace, Alt+Right, Alt+Up | Back, forward, up |
 | Ctrl+L / Alt+D / F4 | Edit address (paths, `%VARS%`, `shell:downloads`, or a command) |
 | Ctrl+F / Ctrl+E / F3 | Search: typing filters this folder, Enter searches all subfolders (`*`/`?` wildcards, several words = all must match), Esc stops |
+| Space | Quick Look: the selected item large over the window (arrows move, Esc/Space closes, Enter opens) |
+| Ctrl+Shift+P / F1 | Command palette: fuzzy-find any command, place, or item in this folder |
+| Ctrl+\ | Dual pane on/off; Tab switches panes; Shift+F5 / Shift+F6 copy / move the selection to the other pane |
+| Ctrl+Shift+S | Calculate folder sizes (selected folders, or all here); they show and sort in the Size column |
+| Ctrl+Shift+H | File hashes: CRC32, MD5, SHA-1, SHA-256, with a "compare with" box |
 | Alt+P | Preview pane (images, videos, PDFs via shell thumbnails, text files, archive and folder summaries) |
 | Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+N | New tab, close tab, next tab, new window |
 | Ctrl+Shift+1…6 or Ctrl+wheel | View: XL / large / medium / small icons, list, details |

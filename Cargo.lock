@@ -1225,16 +1225,20 @@ name = "explorer-io"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crc32fast",
  "eframe",
  "egui",
  "eio-archive",
  "eio-core",
  "eio-shell",
+ "md-5",
  "notify",
  "raw-window-handle",
  "regex",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
+ "sha2",
 ]
 
 [[package]]
@@ -2060,6 +2064,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
 ]
 
 [[package]]

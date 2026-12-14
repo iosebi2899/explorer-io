@@ -39,18 +39,19 @@ struct Loaded {
 
 #[derive(Default)]
 pub struct Preview {
-    key: Option<(PathBuf, Option<SystemTime>)>,
+    key: Option<(PathBuf, Option<SystemTime>, u32)>,
     rx: Option<Receiver<(PathBuf, Loaded)>>,
-    thumb: Option<TextureHandle>,
-    text: Option<String>,
-    info: Vec<(String, String)>,
-    loading: bool,
+    pub thumb: Option<TextureHandle>,
+    pub text: Option<String>,
+    pub info: Vec<(String, String)>,
+    pub loading: bool,
 }
 
 impl Preview {
     /// Make sure the preview shows `path`; starts loading if it changed.
-    fn want(&mut self, ctx: &egui::Context, path: &Path, is_dir: bool, modified: Option<SystemTime>) {
-        let key = (path.to_path_buf(), modified);
+    /// `px` is the thumbnail size to ask the shell for.
+    pub fn want(&mut self, ctx: &egui::Context, path: &Path, is_dir: bool, modified: Option<SystemTime>, px: u32) {
+        let key = (path.to_path_buf(), modified, px);
         if self.key.as_ref() == Some(&key) {
             return;
         }
@@ -65,13 +66,13 @@ impl Preview {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             eio_shell::ensure_com();
-            let loaded = load(&path, is_dir);
+            let loaded = load(&path, is_dir, px);
             let _ = tx.send((path, loaded));
             ctx.request_repaint();
         });
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    pub fn poll(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.rx else { return };
         if let Ok((path, l)) = rx.try_recv() {
             self.rx = None;
@@ -88,12 +89,12 @@ impl Preview {
         }
     }
 
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         *self = Self::default();
     }
 }
 
-fn load(path: &Path, is_dir: bool) -> Loaded {
+fn load(path: &Path, is_dir: bool, px: u32) -> Loaded {
     let mut info = Vec::new();
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if is_dir {
@@ -123,7 +124,7 @@ fn load(path: &Path, is_dir: bool) -> Loaded {
     }
     let text = if is_dir || BINARY_EXTS.contains(&ext.as_str()) { None } else { read_text(path, TEXT_EXTS.contains(&ext.as_str())) };
     // Text files get the text, not a generic icon.
-    let thumb = if text.is_some() { None } else { eio_shell::shell_image(path, THUMB_PX, false) };
+    let thumb = if text.is_some() { None } else { eio_shell::shell_image(path, px, false) };
     Loaded { thumb, text, info }
 }
 
@@ -166,12 +167,7 @@ pub fn pane(app: &mut ExplorerApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let tab = &app.tabs[app.active];
             let sel = tab.selection();
-            // What to show: the single selected item, else the cursor item.
-            let target = match sel.len() {
-                1 => Some(sel[0]),
-                0 => tab.cursor.map(|c| tab.entry(c)),
-                _ => None,
-            };
+            let target = target(tab);
             if sel.len() > 1 {
                 app.preview.clear();
                 let files: Vec<_> = sel.iter().filter(|e| !e.is_dir).collect();
@@ -209,7 +205,7 @@ pub fn pane(app: &mut ExplorerApp, ctx: &egui::Context) {
             if in_archive {
                 app.preview.clear();
             } else {
-                app.preview.want(ctx, &path, is_dir, modified);
+                app.preview.want(ctx, &path, is_dir, modified, THUMB_PX);
             }
             let p = &app.preview;
 
@@ -244,4 +240,14 @@ pub fn pane(app: &mut ExplorerApp, ctx: &egui::Context) {
             }
         });
     app.settings.preview_width = resp.response.rect.width();
+}
+
+/// What a preview shows: the single selected item, else the cursor item.
+pub fn target(tab: &crate::tab::Tab) -> Option<&eio_core::Entry> {
+    let sel = tab.selection();
+    match sel.len() {
+        1 => Some(sel[0]),
+        0 => tab.cursor.map(|c| tab.entry(c)),
+        _ => None,
+    }
 }

@@ -51,8 +51,62 @@ fn paint_fitted(ui: &Ui, tex: &egui::TextureHandle, rect: Rect, tint: Color32) {
 pub fn content(app: &mut ExplorerApp, ctx: &egui::Context) {
     let frame = Frame::none().fill(theme::BG).inner_margin(Margin { left: 4.0, right: 0.0, top: 2.0, bottom: 0.0 });
     egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-        let ExplorerApp { tabs, active, icons, actions, settings, drives, known, cut, drop, .. } = app;
-        let tab = &mut tabs[*active];
+        let Some(other) = app.other_index() else {
+            pane(app, ui, app.active);
+            return;
+        };
+        // Dual pane: two folders side by side; a click makes a pane active.
+        let full = ui.max_rect();
+        let half = (full.width() - 6.0) / 2.0;
+        let left = Rect::from_min_size(full.min, vec2(half, full.height()));
+        let right = Rect::from_min_max(pos2(full.max.x - half, full.min.y), full.max);
+        let (li, ri) = if app.other_left { (other, app.active) } else { (app.active, other) };
+        let other_rect = if app.other_left { left } else { right };
+        let pressed_other = ctx.input(|i| {
+            (i.pointer.any_pressed() || i.raw.dropped_files.len() > 0)
+                && i.pointer.interact_pos().is_some_and(|p| other_rect.contains(p))
+        });
+        if pressed_other {
+            app.switch_pane();
+        }
+        for (idx, rect) in [(li, left), (ri, right)] {
+            let focused = idx == app.active;
+            let mut child = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("pane", rect.min.x as i32)));
+            child.set_clip_rect(rect);
+            let title = app.tabs[idx].title(&app.drives);
+            let color = if focused { theme::TEXT } else { theme::TEXT_DIM };
+            let header = Frame::none()
+                .fill(if focused { theme::BG_RAISED } else { theme::BG_CHROME })
+                .inner_margin(Margin::symmetric(10.0, 5.0))
+                .show(&mut child, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(title).size(13.0).color(color));
+                })
+                .response
+                .rect;
+            if focused {
+                child.painter().line_segment([header.left_bottom(), header.right_bottom()], Stroke::new(2.0_f32, theme::ACCENT));
+            }
+            child.add_space(2.0);
+            pane(app, &mut child, idx);
+            // Dropping files on the pane's empty space puts them in its folder.
+            if let Some(dir) = app.tabs[idx].loc.path().map(|p| p.to_path_buf()) {
+                let body = Rect::from_min_max(pos2(rect.min.x, header.max.y), rect.max);
+                if app.drop.pos.is_some_and(|p| body.contains(p)) && !app.drop.zones.iter().any(|z| z.0.contains(app.drop.pos.unwrap())) {
+                    child.painter().rect_stroke(body.shrink(1.0), 4.0, Stroke::new(1.5_f32, theme::ACCENT));
+                }
+                app.drop.zones.push((body, dir));
+            }
+        }
+        ui.painter().vline(full.min.x + half + 3.0, full.y_range(), Stroke::new(1.0_f32, theme::BORDER));
+    });
+}
+
+/// One folder view: the tab at `idx`.
+fn pane(app: &mut ExplorerApp, ui: &mut Ui, idx: usize) {
+    let ExplorerApp { tabs, icons, actions, settings, drives, known, cut, drop, .. } = app;
+    {
+        let tab = &mut tabs[idx];
         let mut vc = ViewCtx { icons, actions, settings, cut, drop };
         ui.push_id(tab.id, |ui| match tab.loc {
             Location::ThisPc => this_pc(ui, drives, known, &mut vc),
@@ -68,7 +122,7 @@ pub fn content(app: &mut ExplorerApp, ctx: &egui::Context) {
                 }
             }
         });
-    });
+    }
 }
 
 fn empty_message(ui: &Ui, rect: Rect, tab: &Tab) {
@@ -185,15 +239,37 @@ fn background(tab: &mut Tab, bg: &Response, actions: &mut Vec<Action>) {
 // Details view
 // ---------------------------------------------------------------------------
 
+/// Column widths to draw: the saved ones, squeezed when the view is
+/// narrower (dual pane, small window) so every column stays visible.
+/// The Name column gives way first, then the others shrink evenly.
+fn fit_columns(saved: [f32; 4], avail: f32) -> [f32; 4] {
+    let total: f32 = saved.iter().sum();
+    if total <= avail {
+        return saved;
+    }
+    let mut c = saved;
+    c[0] = (c[0] - (total - avail)).max(160.0_f32.min(saved[0]));
+    let rest: f32 = c[1..].iter().sum();
+    let room = (avail - c[0]).max(0.0);
+    if rest > room {
+        let k = room / rest;
+        for w in &mut c[1..] {
+            *w = (*w * k).max(60.0);
+        }
+    }
+    c
+}
+
 fn details(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
     const COLS: [SortKey; 4] = [SortKey::Name, SortKey::Modified, SortKey::Type, SortKey::Size];
     let left_pad = 8.0;
+    let cols = fit_columns(vc.settings.columns, ui.available_width() - left_pad - 14.0);
 
     // Header: click to sort, drag the edges to resize.
     let (hrect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     let mut x = hrect.left() + left_pad;
     for (ci, key) in COLS.iter().enumerate() {
-        let w = vc.settings.columns[ci];
+        let w = cols[ci];
         let r = Rect::from_min_size(pos2(x, hrect.top()), vec2(w, HEADER_H));
         let resp = ui.interact(r, ui.id().with(("hdr", ci)), Sense::click());
         if resp.hovered() {
@@ -236,7 +312,6 @@ fn details(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
 
     let px = (16.0 * ui.ctx().pixels_per_point()).round() as u32;
     let show_ext = vc.settings.show_extensions;
-    let cols = vc.settings.columns;
     let mut area = ScrollArea::vertical().auto_shrink([false, false]).drag_to_scroll(false);
     if let Some(off) = tab.pending_scroll.take() {
         area = area.vertical_scroll_offset(off);
@@ -284,7 +359,8 @@ fn details(ui: &mut Ui, tab: &mut Tab, vc: &mut ViewCtx) {
                 p.galley(pos2(x + 8.0, cy - g.size().y / 2.0), g, theme::TEXT_DIM);
                 x += cols[2];
 
-                if !e.is_dir {
+                // Folders show a size once it has been calculated (Ctrl+Shift+S).
+                if !e.is_dir || e.size > 0 {
                     p.text(pos2(x + cols[3] - 10.0, cy), Align2::RIGHT_CENTER, eio_core::format_size_kb(e.size), FontId::proportional(13.0), theme::TEXT_DIM);
                 }
                 (e.path.clone(), e.is_dir, renaming)

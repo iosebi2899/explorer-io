@@ -167,6 +167,12 @@ pub struct ExplorerApp {
     pub release_pointer: bool,
     pub arc: ArcState,
     pub preview: crate::preview::Preview,
+    pub quicklook: crate::quicklook::QuickLook,
+    pub palette: crate::palette::Palette,
+    pub tools: crate::tools::Tools,
+    /// Dual pane: the id of the tab shown in the other pane, and its side.
+    pub other: Option<u64>,
+    pub other_left: bool,
 }
 
 impl ExplorerApp {
@@ -213,6 +219,11 @@ impl ExplorerApp {
             release_pointer: false,
             arc: ArcState::default(),
             preview: Default::default(),
+            quicklook: Default::default(),
+            palette: Default::default(),
+            tools: Default::default(),
+            other: None,
+            other_left: false,
             settings,
         };
         app.refresh_drives();
@@ -256,6 +267,41 @@ impl ExplorerApp {
 
     pub fn tab_mut(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
+    }
+
+    /// Index of the tab in the other pane, if dual pane is on.
+    pub fn other_index(&self) -> Option<usize> {
+        let id = self.other?;
+        self.tabs.iter().position(|t| t.id == id).filter(|&i| i != self.active)
+    }
+
+    /// Dual pane on/off. Turning it on opens the current folder in a new
+    /// tab on the right.
+    pub fn toggle_split(&mut self) {
+        if self.other_index().is_some() {
+            self.other = None;
+            return;
+        }
+        let tab = Tab::new(self.next_tab_id, self.tab().loc.clone(), &self.settings, &self.ctx);
+        self.next_tab_id += 1;
+        self.other = Some(tab.id);
+        self.other_left = false;
+        self.tabs.insert(self.active + 1, tab);
+    }
+
+    /// Make the other pane the active one.
+    pub fn switch_pane(&mut self) {
+        if let Some(o) = self.other_index() {
+            self.other = Some(self.tabs[self.active].id);
+            self.active = o;
+            self.other_left = !self.other_left;
+            self.address.editing = false;
+        }
+    }
+
+    /// The other pane's folder, for "copy/move to other pane".
+    pub fn other_folder(&self) -> Option<PathBuf> {
+        self.other_index().and_then(|i| self.tabs[i].loc.path().map(Path::to_path_buf))
     }
 
     pub fn open_tab(&mut self, loc: Location) {
@@ -357,9 +403,14 @@ impl ExplorerApp {
     // ----- keyboard ---------------------------------------------------------
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        if self.palette.open {
+            return; // the palette takes the keyboard
+        }
         let text_focus = ctx.memory(|m| m.focused().is_some());
         let paste = eio_shell::hook::take_paste();
         let mut acts = Vec::new();
+        // App methods to run once the input is released.
+        let mut later: Vec<fn(&mut ExplorerApp)> = Vec::new();
 
         ctx.input_mut(|i| {
             let alt = Modifiers::ALT;
@@ -379,6 +430,24 @@ impl ExplorerApp {
             }
             if i.consume_key(alt, Key::P) {
                 self.settings.show_preview = !self.settings.show_preview;
+            }
+            if i.consume_key(cmd_shift, Key::P) || i.consume_key(Modifiers::NONE, Key::F1) {
+                later.push(ExplorerApp::toggle_palette);
+            }
+            if i.consume_key(cmd, Key::Backslash) {
+                later.push(ExplorerApp::toggle_split);
+            }
+            if i.consume_key(cmd_shift, Key::S) {
+                later.push(ExplorerApp::calc_folder_sizes);
+            }
+            if i.consume_key(cmd_shift, Key::H) {
+                later.push(ExplorerApp::open_hashes);
+            }
+            if i.consume_key(shift, Key::F5) {
+                later.push(|a| a.to_other_pane(true));
+            }
+            if i.consume_key(shift, Key::F6) {
+                later.push(|a| a.to_other_pane(false));
             }
             if i.consume_key(Modifiers::NONE, Key::F5) || i.consume_key(cmd, Key::R) {
                 acts.push(Action::Refresh);
@@ -433,6 +502,9 @@ impl ExplorerApp {
             if text_focus {
                 return;
             }
+            if self.other.is_some() && i.consume_key(Modifiers::NONE, Key::Tab) {
+                later.push(ExplorerApp::switch_pane);
+            }
 
             // List keys: only when no text box has focus.
             let tab = &mut self.tabs[self.active];
@@ -471,6 +543,9 @@ impl ExplorerApp {
             }
             if i.consume_key(Modifiers::NONE, Key::Enter) {
                 acts.push(Action::OpenSelected);
+                if self.quicklook.open {
+                    self.quicklook.toggle();
+                }
             }
             if i.consume_key(alt, Key::Enter) {
                 let target = tab.selection().first().map(|e| e.path.clone()).or(folder.clone());
@@ -484,8 +559,21 @@ impl ExplorerApp {
                     acts.push(Action::CopyText(paths.join("\r\n")));
                 }
             }
+            // Quick Look: Space opens and closes; Esc closes before it
+            // clears the selection; Enter opens the item and closes it.
+            if i.consume_key(Modifiers::NONE, Key::Space) && n > 0 {
+                if !self.quicklook.open && tab.selected.is_empty() {
+                    let c = tab.cursor.unwrap_or(0);
+                    tab.select_only(c);
+                }
+                self.quicklook.toggle();
+            }
             if i.consume_key(Modifiers::NONE, Key::Escape) {
-                tab.clear_selection();
+                if self.quicklook.open {
+                    self.quicklook.toggle();
+                } else {
+                    tab.clear_selection();
+                }
             }
             if n > 0 {
                 let grid = !matches!(tab.view_mode, ViewMode::Details);
@@ -544,6 +632,23 @@ impl ExplorerApp {
             }
         });
         self.actions.extend(acts);
+        for f in later {
+            f(self);
+        }
+    }
+
+    /// Copy or move the selection into the other pane's folder.
+    pub fn to_other_pane(&mut self, copy: bool) {
+        let Some(dest) = self.other_folder() else {
+            self.toast("Turn on dual pane (Ctrl+\\) with a folder open in the other pane", true);
+            return;
+        };
+        let srcs = self.tab().selected_paths();
+        if srcs.is_empty() || self.tab().loc.path().is_none() {
+            self.toast("Select items in a folder first", true);
+            return;
+        }
+        self.transfer(srcs, dest, copy);
     }
 
     // ----- drag and drop --------------------------------------------------
@@ -604,9 +709,14 @@ impl eframe::App for ExplorerApp {
         self.icons.pump(ctx);
         self.poll_background(ctx);
         self.poll_jobs();
+        self.poll_tools();
         let show_hidden = self.settings.show_hidden;
-        if self.tab().dirty {
-            self.tab_mut().rebuild_view(show_hidden);
+        for idx in [Some(self.active), self.other_index()].into_iter().flatten() {
+            let t = &mut self.tabs[idx];
+            if t.dirty {
+                crate::tools::fill_sizes(&self.tools.sizes, t);
+                t.rebuild_view(show_hidden);
+            }
         }
 
         self.handle_keys(ctx);
@@ -627,6 +737,9 @@ impl eframe::App for ExplorerApp {
         views::content(self, ctx);
         chrome::toasts(self, ctx);
         self.archive_windows(ctx);
+        crate::quicklook::show(self, ctx);
+        self.hash_window(ctx);
+        crate::palette::show(self, ctx);
 
         if let Some(b) = &mut self.batch {
             if let Some(changes) = b.show(ctx) {

@@ -104,7 +104,9 @@ impl ExplorerApp {
                     }
                 }
                 Action::SelectTab(i) => {
-                    if i < self.tabs.len() {
+                    if Some(i) == self.other_index() {
+                        self.switch_pane();
+                    } else if i < self.tabs.len() {
                         self.active = i;
                         self.address.editing = false;
                     }
