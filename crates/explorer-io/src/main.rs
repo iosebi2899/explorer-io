@@ -1,15 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actions;
 mod app;
+mod archive_ui;
 mod chrome;
 mod fonts;
 mod glyph;
 mod icons;
 mod nav;
+mod preview;
+mod rename;
 mod settings;
 mod tab;
 mod theme;
 mod views;
+mod watch;
 
 use std::path::PathBuf;
 

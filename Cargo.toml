@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/eio-shell", "crates/eio-core", "crates/explorer-io"]
+members = ["crates/eio-shell", "crates/eio-core", "crates/explorer-io", "crates/eio-archive"]
 
 [workspace.package]
 version = "0.1.0"
@@ -27,7 +27,15 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_LibraryLoader",
 ] }
+raw-window-handle = "0.6"
+notify = "6"
+regex = "1"
 
 # Keep dependencies optimised even in debug builds so the UI stays smooth.
 [profile.dev.package."*"]

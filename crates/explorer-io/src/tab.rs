@@ -1,7 +1,9 @@
 //! One browsing tab: location, history, listing and selection.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 
 use egui::Modifiers;
 use eio_core::{Entry, Location, SortKey, ViewMode};
@@ -15,7 +17,25 @@ struct HistoryItem {
     focus: Option<String>,
 }
 
-type LoadResult = (u64, std::io::Result<Vec<Entry>>);
+/// Messages from a listing thread, tagged with the load generation.
+enum Load {
+    /// A whole folder (or its error).
+    All(std::io::Result<Vec<Entry>>),
+    /// More search results.
+    More(Vec<Entry>),
+    /// The search is complete.
+    Finished,
+}
+
+type LoadResult = (u64, Load);
+
+/// An item being renamed in place.
+pub struct InlineRename {
+    pub name: String,
+    pub text: String,
+    /// First frame: focus the editor and select the name without extension.
+    pub start: bool,
+}
 
 pub struct Tab {
     pub id: u64,
@@ -44,8 +64,12 @@ pub struct Tab {
     pub pending_scroll: Option<f32>,
     pub ensure_visible: bool,
     pub grid_cols: usize,
+    pub renaming: Option<InlineRename>,
+    pending_rename: Option<String>,
 
     rx: Option<Receiver<LoadResult>>,
+    /// Stops the running search walk.
+    search_cancel: Option<Arc<AtomicBool>>,
     generation: u64,
     pending_focus: Option<String>,
     restore_selection: Option<HashSet<String>>,
@@ -77,7 +101,10 @@ impl Tab {
             pending_scroll: None,
             ensure_visible: false,
             grid_cols: 1,
+            renaming: None,
+            pending_rename: None,
             rx: None,
+            search_cancel: None,
             generation: 0,
             pending_focus: None,
             restore_selection: None,
@@ -99,6 +126,11 @@ impl Tab {
                     .map(|d| d.display.clone())
                     .unwrap_or_else(|| p.to_string_lossy().into_owned()),
             },
+            Location::Archive { file, inner } => match inner.rsplit('/').next().filter(|s| !s.is_empty()) {
+                Some(n) => n.to_string(),
+                None => file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            },
+            Location::Search { query, .. } => format!("Search: {query}"),
         }
     }
 
@@ -114,14 +146,41 @@ impl Tab {
         self.pending_focus = focus;
         self.pending_scroll = Some(scroll);
         self.restore_selection = None;
+        self.renaming = None;
+        self.pending_rename = None;
         self.start_listing(ctx);
     }
 
     fn start_listing(&mut self, ctx: &egui::Context) {
+        if let Some(c) = self.search_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
         match &self.loc {
             Location::ThisPc => {
                 self.loading = false;
                 self.rx = None;
+            }
+            Location::Search { root, query } => {
+                let (tx, rx) = channel();
+                let (root, query) = (root.clone(), eio_core::Query::parse(query));
+                let generation = self.generation;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.search_cancel = Some(cancel.clone());
+                self.entries.clear();
+                self.dirty = true;
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    eio_shell::ensure_com();
+                    eio_core::search(&root, &query, false, &cancel, |batch| {
+                        let ok = tx.send((generation, Load::More(batch))).is_ok();
+                        ctx.request_repaint();
+                        ok
+                    });
+                    let _ = tx.send((generation, Load::Finished));
+                    ctx.request_repaint();
+                });
+                self.rx = Some(rx);
+                self.loading = true;
             }
             Location::Path(p) => {
                 let (tx, rx) = channel();
@@ -130,7 +189,24 @@ impl Tab {
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
                     eio_shell::ensure_com();
-                    let _ = tx.send((generation, eio_core::list_dir(&path)));
+                    let _ = tx.send((generation, Load::All(eio_core::list_dir(&path))));
+                    ctx.request_repaint();
+                });
+                self.rx = Some(rx);
+                self.loading = true;
+            }
+            Location::Archive { file, inner } => {
+                let (tx, rx) = channel();
+                let (file, inner) = (file.clone(), inner.clone());
+                let generation = self.generation;
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    eio_shell::ensure_com();
+                    let r = crate::archive_ui::list_dir(&file, &inner).map_err(|e| {
+                        let msg = if crate::archive_ui::is_password_error(&e) { crate::archive_ui::PASSWORD_MARK.to_string() } else { e.to_string() };
+                        std::io::Error::other(msg)
+                    });
+                    let _ = tx.send((generation, Load::All(r)));
                     ctx.request_repaint();
                 });
                 self.rx = Some(rx);
@@ -151,23 +227,45 @@ impl Tab {
     /// Take a finished listing, if any.
     pub fn poll(&mut self) {
         let Some(rx) = &self.rx else { return };
-        if let Ok((generation, result)) = rx.try_recv() {
-            self.rx = None;
+        let mut done = false;
+        while let Ok((generation, msg)) = rx.try_recv() {
             if generation != self.generation {
-                return;
+                continue;
             }
-            self.loading = false;
-            match result {
-                Ok(entries) => {
+            match msg {
+                Load::All(Ok(entries)) => {
                     self.entries = entries;
                     self.error = None;
+                    done = true;
                 }
-                Err(e) => {
+                Load::All(Err(e)) => {
                     self.entries.clear();
                     self.error = Some(e.to_string());
+                    done = true;
                 }
+                Load::More(mut batch) => self.entries.append(&mut batch),
+                Load::Finished => done = true,
             }
             self.dirty = true;
+            if done {
+                break;
+            }
+        }
+        if done {
+            self.rx = None;
+            self.loading = false;
+            self.search_cancel = None;
+        }
+    }
+
+    pub fn searching(&self) -> bool {
+        self.search_cancel.is_some()
+    }
+
+    /// Stop a running search (keeps what was found so far).
+    pub fn stop_search(&mut self) {
+        if let Some(c) = self.search_cancel.take() {
+            c.store(true, Ordering::Relaxed);
         }
     }
 
@@ -201,6 +299,40 @@ impl Tab {
                 self.ensure_visible = true;
             }
         }
+
+        if let Some(name) = self.pending_rename.take() {
+            if let Some(i) = self.index_of(&name) {
+                self.select_only(i);
+                self.ensure_visible = true;
+                self.renaming = Some(InlineRename { text: name.clone(), name, start: true });
+            }
+        }
+        if let Some(r) = &self.renaming {
+            if self.index_of(&r.name).is_none() {
+                self.renaming = None;
+            }
+        }
+    }
+
+    /// Start renaming the item under the cursor.
+    pub fn start_rename(&mut self) {
+        let Some(c) = self.cursor.filter(|&c| c < self.view.len()) else { return };
+        let name = self.entry(c).name.clone();
+        self.select_only(c);
+        self.renaming = Some(InlineRename { text: name.clone(), name, start: true });
+        self.ensure_visible = true;
+    }
+
+    /// After the next reload, select these items (e.g. pasted files).
+    pub fn select_after_load(&mut self, names: Vec<String>) {
+        self.pending_focus = names.first().cloned();
+        self.restore_selection = Some(names.into_iter().collect());
+    }
+
+    /// After the next reload, rename this item in place (new folder).
+    pub fn rename_after_load(&mut self, name: String) {
+        self.pending_focus = Some(name.clone());
+        self.pending_rename = Some(name);
     }
 
     pub fn index_of(&self, name: &str) -> Option<usize> {
@@ -341,6 +473,16 @@ impl Tab {
         self.selected = self.view.iter().map(|&i| self.entries[i].name.clone()).collect();
     }
 
+    pub fn invert_selection(&mut self) {
+        let all: HashSet<String> = self.view.iter().map(|&i| self.entries[i].name.clone()).collect();
+        self.selected = all.difference(&self.selected).cloned().collect();
+    }
+
+    /// Paths of the selected items, in display order.
+    pub fn selected_paths(&self) -> Vec<std::path::PathBuf> {
+        self.selection().iter().map(|e| e.path.clone()).collect()
+    }
+
     pub fn clear_selection(&mut self) {
         self.selected.clear();
     }
@@ -394,5 +536,11 @@ impl Tab {
         } else if bottom > self.scroll + self.viewport_h && self.viewport_h > 0.0 {
             self.pending_scroll = Some(bottom - self.viewport_h);
         }
+    }
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        self.stop_search();
     }
 }

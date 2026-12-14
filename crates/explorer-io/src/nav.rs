@@ -2,10 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use egui::{pos2, vec2, Align2, Button, Frame, Margin, Rect, Sense, Ui};
+use egui::{pos2, vec2, Align2, Frame, Margin, Rect, Sense, Ui};
 use eio_core::Location;
 
-use crate::app::{Action, ExplorerApp};
+use crate::app::{Action, ExplorerApp, MenuTarget};
 use crate::{glyph, theme, views};
 
 const ROW_H: f32 = 28.0;
@@ -97,32 +97,6 @@ fn row(
     Row { resp, arrow }
 }
 
-fn location_menu(ui: &mut Ui, actions: &mut Vec<Action>, path: &Path) {
-    let loc = Location::Path(path.to_path_buf());
-    if ui.button("Open in new tab").clicked() {
-        actions.push(Action::NewTab(loc.clone()));
-        ui.close_menu();
-    }
-    if ui.button("Open in new window").clicked() {
-        actions.push(Action::NewWindow(loc));
-        ui.close_menu();
-    }
-    if ui.button("Open in Terminal").clicked() {
-        actions.push(Action::Terminal(path.to_path_buf()));
-        ui.close_menu();
-    }
-    ui.separator();
-    if ui.add(Button::new("Copy as path").shortcut_text("Ctrl+Shift+C")).clicked() {
-        actions.push(Action::CopyText(format!("\"{}\"", path.display())));
-        ui.close_menu();
-    }
-    ui.separator();
-    if ui.add(Button::new("Properties").shortcut_text("Alt+Enter")).clicked() {
-        actions.push(Action::Properties(path.to_path_buf()));
-        ui.close_menu();
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn folder_node(app: &mut ExplorerApp, ui: &mut Ui, section: u8, depth: usize, label: &str, g: &str, path: &Path, current: &Location) {
     let key = (section, path.to_path_buf());
@@ -143,7 +117,16 @@ fn folder_node(app: &mut ExplorerApp, ui: &mut Ui, section: u8, depth: usize, la
     if r.resp.middle_clicked() {
         app.actions.push(Action::NewTab(Location::Path(path.to_path_buf())));
     }
-    r.resp.on_hover_text(path.display().to_string()).context_menu(|ui| location_menu(ui, &mut app.actions, path));
+    if r.resp.secondary_clicked() {
+        app.actions.push(Action::ContextMenu(MenuTarget::Path(path.to_path_buf())));
+    }
+    if let Some(pos) = app.drop.pos {
+        app.drop.zones.push((r.resp.rect, path.to_path_buf()));
+        if r.resp.rect.contains(pos) {
+            ui.painter().rect_stroke(r.resp.rect, 4.0, egui::Stroke::new(1.5_f32, theme::ACCENT));
+        }
+    }
+    r.resp.on_hover_text(path.display().to_string());
 
     if expanded {
         let show_hidden = app.settings.show_hidden;

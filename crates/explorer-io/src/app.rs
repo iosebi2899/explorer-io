@@ -1,17 +1,31 @@
-//! Application state, frame layout, keyboard shortcuts and actions.
+//! Application state, frame layout and keyboard shortcuts. Actions are
+//! applied in `actions.rs`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 
-use egui::{Key, Modifiers, PointerButton};
+use egui::{Key, Modifiers, PointerButton, Pos2, Rect};
 use eio_core::{Location, SortKey, ViewMode};
 use eio_shell::{DriveInfo, KnownFolder};
 
+use crate::archive_ui::{ArcAction, ArcState};
 use crate::icons::Icons;
+use crate::rename::BatchRename;
 use crate::settings::Settings;
 use crate::tab::Tab;
+use crate::watch::Watch;
 use crate::{chrome, nav, views};
+
+/// What a right-click menu is for.
+pub enum MenuTarget {
+    /// The selected items of the active tab.
+    Selection,
+    /// The empty space of the active tab's folder.
+    Background,
+    /// One specific item (navigation tree, This PC tiles).
+    Path(PathBuf),
+}
 
 /// Everything the UI can ask for. Widgets push actions; they are applied
 /// after the frame is laid out, which keeps borrowing simple.
@@ -26,7 +40,6 @@ pub enum Action {
     Refresh,
     OpenSelected,
     Open(PathBuf, bool),
-    OpenWith(PathBuf),
     Terminal(PathBuf),
     CopyText(String),
     Properties(PathBuf),
@@ -36,6 +49,57 @@ pub enum Action {
     FocusSearch,
     NewWindow(Location),
     Run(String),
+    // File operations
+    Copy,
+    Cut,
+    Paste(PathBuf),
+    Delete { permanent: bool },
+    StartRename,
+    CommitRename(PathBuf, String),
+    Rename(Vec<(PathBuf, String)>),
+    BatchRename,
+    NewFolder,
+    NewTextFile,
+    CopyTo,
+    MoveTo,
+    Undo,
+    SelectAll,
+    InvertSelection,
+    ContextMenu(MenuTarget),
+    DragOut,
+    Drop { paths: Vec<PathBuf>, target: PathBuf },
+    Archive(ArcAction),
+}
+
+/// How to reverse a finished operation.
+pub enum Undo {
+    /// (current path, previous name)
+    Rename(Vec<(PathBuf, String)>),
+    /// (current path, original folder, original name)
+    Move(Vec<(PathBuf, PathBuf, String)>),
+    /// Items that were created (copies, new folders): undo recycles them.
+    Created(Vec<PathBuf>),
+}
+
+impl Undo {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Undo::Rename(_) => "rename",
+            Undo::Move(_) => "move",
+            Undo::Created(_) => "copy",
+        }
+    }
+}
+
+/// Result of a background file operation.
+#[derive(Default)]
+pub struct OpDone {
+    pub undo: Option<Undo>,
+    pub error: Option<String>,
+    pub message: Option<String>,
+    /// Folder to reload and the items to select in it.
+    pub dir: Option<PathBuf>,
+    pub select: Vec<String>,
 }
 
 pub struct AddressState {
@@ -50,8 +114,30 @@ pub struct NavState {
     pub children: HashMap<PathBuf, Vec<(String, PathBuf)>>,
 }
 
+/// Files being dragged over the window (from anywhere, including us).
+#[derive(Default)]
+pub struct DropState {
+    /// Pointer position while files hover over the window.
+    pub pos: Option<Pos2>,
+    /// Folders under the pointer that accept a drop, registered by the views.
+    pub zones: Vec<(Rect, PathBuf)>,
+}
+
+impl DropState {
+    pub fn target_at(&self, pos: Pos2) -> Option<&PathBuf> {
+        self.zones.iter().rev().find(|(r, _)| r.contains(pos)).map(|(_, p)| p)
+    }
+}
+
+pub struct Toast {
+    pub text: String,
+    pub until: f64,
+    pub error: bool,
+}
+
 pub struct ExplorerApp {
     pub ctx: egui::Context,
+    pub hwnd: isize,
     pub tabs: Vec<Tab>,
     pub active: usize,
     next_tab_id: u64,
@@ -67,6 +153,20 @@ pub struct ExplorerApp {
     pub search_focus: bool,
     pub subdir_cache: HashMap<PathBuf, Vec<(String, PathBuf)>>,
     title: String,
+
+    /// Items cut to the clipboard (drawn faded).
+    pub cut: HashSet<PathBuf>,
+    pub undo: Vec<Undo>,
+    pub ops_tx: Sender<OpDone>,
+    ops_rx: Receiver<OpDone>,
+    pub toasts: Vec<Toast>,
+    pub batch: Option<BatchRename>,
+    watch: Watch,
+    pub drop: DropState,
+    /// An OLE drag just ended: tell egui the mouse button is up.
+    pub release_pointer: bool,
+    pub arc: ArcState,
+    pub preview: crate::preview::Preview,
 }
 
 impl ExplorerApp {
@@ -78,10 +178,18 @@ impl ExplorerApp {
             .iter()
             .filter_map(|k| k.path().map(|p| (*k, p)))
             .collect();
+        let hwnd = window_handle(cc);
+        if hwnd != 0 {
+            eio_shell::hook::install(hwnd);
+            eio_shell::enable_dark_menus();
+        }
+        let (ops_tx, ops_rx) = channel();
 
         let mut app = Self {
             icons: Icons::new(&ctx),
+            watch: Watch::new(&ctx),
             ctx,
+            hwnd,
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 1,
@@ -95,11 +203,29 @@ impl ExplorerApp {
             search_focus: false,
             subdir_cache: HashMap::new(),
             title: String::new(),
+            cut: HashSet::new(),
+            undo: Vec::new(),
+            ops_tx,
+            ops_rx,
+            toasts: Vec::new(),
+            batch: None,
+            drop: DropState::default(),
+            release_pointer: false,
+            arc: ArcState::default(),
+            preview: Default::default(),
             settings,
         };
         app.refresh_drives();
 
+        let mut select: Option<String> = None;
         let start_locs: Vec<Location> = match start {
+            // An archive opens inside it, like a folder.
+            Some(p) if p.is_file() && eio_archive::is_archive(&p) => vec![Location::Archive { file: p, inner: String::new() }],
+            // A file: open its folder with the file selected (explorer /select).
+            Some(p) if p.is_file() => {
+                select = p.file_name().map(|n| n.to_string_lossy().into_owned());
+                vec![Location::Path(p.parent().map(Path::to_path_buf).unwrap_or(p))]
+            }
             Some(p) => vec![Location::Path(p)],
             None if app.settings.restore_session && !app.settings.session_tabs.is_empty() => {
                 app.settings.session_tabs.clone()
@@ -109,9 +235,16 @@ impl ExplorerApp {
         for loc in start_locs {
             let loc = match loc {
                 Location::Path(p) if !p.exists() => Location::ThisPc,
+                Location::Archive { file, .. } if !file.exists() => Location::ThisPc,
+                // Don't re-run old searches at start-up; show their folder.
+                Location::Search { root, .. } if root.exists() => Location::Path(root),
+                Location::Search { .. } => Location::ThisPc,
                 other => other,
             };
             app.open_tab(loc);
+        }
+        if let Some(name) = select {
+            app.tab_mut().set_pending_focus(Some(name));
         }
         app.active = app.settings.session_active.min(app.tabs.len() - 1);
         app
@@ -121,11 +254,11 @@ impl ExplorerApp {
         &self.tabs[self.active]
     }
 
-    fn tab_mut(&mut self) -> &mut Tab {
+    pub fn tab_mut(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
     }
 
-    fn open_tab(&mut self, loc: Location) {
+    pub fn open_tab(&mut self, loc: Location) {
         let tab = Tab::new(self.next_tab_id, loc, &self.settings, &self.ctx);
         self.next_tab_id += 1;
         self.tabs.push(tab);
@@ -147,209 +280,77 @@ impl ExplorerApp {
         self.drives.iter().find(|d| d.root == root).map(|d| d.display.as_str())
     }
 
+    pub fn toast(&mut self, text: impl Into<String>, error: bool) {
+        let until = self.ctx.input(|i| i.time) + if error { 6.0 } else { 3.5 };
+        self.toasts.push(Toast { text: text.into(), until, error });
+    }
+
     fn save_session(&mut self) {
         self.settings.session_tabs = self.tabs.iter().map(|t| t.loc.clone()).collect();
         self.settings.session_active = self.active;
         self.settings.save();
     }
 
-    // ----- actions --------------------------------------------------------
-
-    fn apply_actions(&mut self) {
+    /// Reload every tab showing `dir` (keeping selection), and forget
+    /// cached sub-folder lists for it.
+    pub fn reload_dir(&mut self, dir: &Path, select: Option<Vec<String>>) {
         let ctx = self.ctx.clone();
-        for action in std::mem::take(&mut self.actions) {
-            match action {
-                Action::Navigate(loc) => self.navigate(loc, None),
-                Action::NewTab(loc) => self.open_tab(loc),
-                Action::CloseTab(i) => {
-                    if self.tabs.len() == 1 {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    } else if i < self.tabs.len() {
-                        self.tabs.remove(i);
-                        if self.active > i || self.active >= self.tabs.len() {
-                            self.active = self.active.saturating_sub(1);
-                        }
+        for t in &mut self.tabs {
+            if t.loc.path() == Some(dir) {
+                t.refresh(&ctx);
+                if let Some(names) = &select {
+                    if !names.is_empty() {
+                        t.select_after_load(names.clone());
                     }
                 }
-                Action::SelectTab(i) => {
-                    if i < self.tabs.len() {
-                        self.active = i;
-                        self.address.editing = false;
-                    }
-                }
-                Action::Back => {
-                    self.icons.on_navigate();
-                    self.tab_mut().back(&ctx);
-                }
-                Action::Forward => {
-                    self.icons.on_navigate();
-                    self.tab_mut().forward(&ctx);
-                }
-                Action::Up => {
-                    self.icons.on_navigate();
-                    self.tab_mut().up(&ctx);
-                }
-                Action::Refresh => {
-                    self.icons.clear_items();
-                    self.nav.children.clear();
-                    self.subdir_cache.clear();
-                    self.refresh_drives();
-                    self.tab_mut().refresh(&ctx);
-                }
-                Action::OpenSelected => {
-                    let items: Vec<(PathBuf, bool)> =
-                        self.tab().selection().iter().map(|e| (e.path.clone(), e.is_dir)).collect();
-                    let dirs: Vec<&(PathBuf, bool)> = items.iter().filter(|i| i.1).collect();
-                    // One folder: go into it. Several: each opens in its own tab.
-                    if dirs.len() == 1 {
-                        self.navigate(Location::Path(dirs[0].0.clone()), None);
-                    } else {
-                        for d in dirs {
-                            self.open_tab(Location::Path(d.0.clone()));
-                        }
-                    }
-                    for (p, is_dir) in &items {
-                        if !is_dir {
-                            self.open_file(p);
-                        }
-                    }
-                }
-                Action::Open(p, is_dir) => {
-                    if is_dir {
-                        self.navigate(Location::Path(p), None);
-                    } else {
-                        self.open_file(&p);
-                    }
-                }
-                Action::OpenWith(p) => {
-                    let _ = eio_shell::open_with(&p);
-                }
-                Action::Terminal(dir) => open_terminal(&dir),
-                Action::CopyText(s) => ctx.output_mut(|o| o.copied_text = s),
-                Action::Properties(p) => eio_shell::show_properties(&p),
-                Action::SetView(v) => {
-                    self.tab_mut().view_mode = v;
-                    self.tab_mut().ensure_visible = true;
-                    self.settings.view = v;
-                }
-                Action::SortBy(k) => {
-                    let tab = self.tab_mut();
-                    if tab.sort == k {
-                        tab.sort_ascending = !tab.sort_ascending;
-                    } else {
-                        tab.sort = k;
-                        tab.sort_ascending = k.default_ascending();
-                    }
-                    tab.dirty = true;
-                    tab.ensure_visible = true;
-                    let (s, a) = (tab.sort, tab.sort_ascending);
-                    self.settings.sort = s;
-                    self.settings.sort_ascending = a;
-                }
-                Action::EditAddress => {
-                    self.address.editing = true;
-                    self.address.text = match &self.tab().loc {
-                        Location::ThisPc => "This PC".into(),
-                        Location::Path(p) => p.to_string_lossy().into_owned(),
-                    };
-                    self.address.request_focus = true;
-                }
-                Action::FocusSearch => self.search_focus = true,
-                Action::NewWindow(loc) => {
-                    if let Ok(exe) = std::env::current_exe() {
-                        let mut cmd = std::process::Command::new(exe);
-                        if let Location::Path(p) = loc {
-                            cmd.arg(p);
-                        }
-                        let _ = cmd.spawn();
-                    }
-                }
-                Action::Run(input) => self.run_address(&input),
             }
         }
+        self.nav.children.remove(dir);
+        self.subdir_cache.remove(dir);
     }
 
-    fn navigate(&mut self, loc: Location, select: Option<String>) {
-        self.address.editing = false;
-        self.icons.on_navigate();
-        if loc == Location::ThisPc {
-            self.refresh_drives();
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.drives_rx {
+            if let Ok(d) = rx.try_recv() {
+                self.drives = d;
+                self.drives_rx = None;
+            }
         }
-        let ctx = self.ctx.clone();
-        let tab = self.tab_mut();
-        tab.navigate(loc, &ctx);
-        if select.is_some() {
-            tab.set_pending_focus(select);
+        for t in &mut self.tabs {
+            t.poll();
         }
-    }
-
-    fn open_file(&mut self, path: &Path) {
-        let is_lnk = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-        if is_lnk {
-            if let Some(target) = eio_shell::resolve_shortcut(path) {
-                if target.is_dir() {
-                    self.navigate(Location::Path(target), None);
-                    return;
+        while let Ok(done) = self.ops_rx.try_recv() {
+            // Search results don't re-run after an operation: drop the
+            // ones that were moved, renamed or deleted.
+            for t in &mut self.tabs {
+                if matches!(t.loc, Location::Search { .. }) {
+                    let before = t.entries.len();
+                    t.entries.retain(|e| e.path.exists());
+                    t.dirty |= t.entries.len() != before;
                 }
             }
-        }
-        let path = path.to_path_buf();
-        std::thread::spawn(move || {
-            let _ = eio_shell::open(&path);
-        });
-    }
-
-    /// Whatever was typed into the address bar: a path, a file, a shell
-    /// alias, or a command to run.
-    fn run_address(&mut self, input: &str) {
-        let raw = input.trim().trim_matches('"');
-        let lower = raw.to_lowercase();
-        if raw.is_empty() || lower == "this pc" || lower == "shell:mycomputerfolder" {
-            self.navigate(Location::ThisPc, None);
-            return;
-        }
-        let alias = match lower.as_str() {
-            "shell:desktop" => Some(KnownFolder::Desktop),
-            "shell:downloads" => Some(KnownFolder::Downloads),
-            "shell:personal" | "shell:documents" => Some(KnownFolder::Documents),
-            "shell:my pictures" | "shell:pictures" => Some(KnownFolder::Pictures),
-            "shell:my music" | "shell:music" => Some(KnownFolder::Music),
-            "shell:my video" | "shell:videos" => Some(KnownFolder::Videos),
-            "shell:profile" | "~" => Some(KnownFolder::Profile),
-            "shell:appdata" => Some(KnownFolder::RoamingAppData),
-            _ => None,
-        };
-        if let Some(p) = alias.and_then(|k| k.path()) {
-            self.navigate(Location::Path(p), None);
-            return;
-        }
-        let mut expanded = eio_core::expand_env(raw);
-        if expanded.len() == 2 && expanded.ends_with(':') {
-            expanded.push('\\');
-        }
-        let mut path = PathBuf::from(&expanded);
-        if path.is_relative() {
-            if let Some(cur) = self.tab().loc.path() {
-                let joined = cur.join(&path);
-                if joined.exists() {
-                    path = joined;
-                }
+            if let Some(u) = done.undo {
+                self.undo.push(u);
+            }
+            if let Some(e) = done.error {
+                self.toast(e, true);
+            }
+            if let Some(m) = done.message {
+                self.toast(m, false);
+            }
+            if let Some(dir) = done.dir {
+                self.reload_dir(&dir, Some(done.select));
             }
         }
-        if path.is_dir() {
-            self.navigate(Location::Path(path), None);
-        } else if path.is_file() {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-            if let Some(parent) = path.parent() {
-                self.navigate(Location::Path(parent.to_path_buf()), name);
-            }
-        } else {
-            // Not a path: let the shell run it (cmd, notepad, URLs...).
-            self.address.editing = false;
-            let cmd = raw.to_string();
-            std::thread::spawn(move || {
-                let _ = eio_shell::run(&cmd);
-            });
+        let now = ctx.input(|i| i.time);
+        let dirs: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.loc.path().map(Path::to_path_buf)).collect();
+        self.watch.sync(dirs.iter().map(PathBuf::as_path));
+        for dir in self.watch.poll(now, ctx) {
+            self.reload_dir(&dir, None);
+        }
+        self.toasts.retain(|t| t.until > now);
+        if !self.toasts.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 
@@ -357,11 +358,13 @@ impl ExplorerApp {
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
         let text_focus = ctx.memory(|m| m.focused().is_some());
+        let paste = eio_shell::hook::take_paste();
         let mut acts = Vec::new();
 
         ctx.input_mut(|i| {
             let alt = Modifiers::ALT;
             let cmd = Modifiers::COMMAND;
+            let shift = Modifiers::SHIFT;
             let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
 
             // Work everywhere, even while typing.
@@ -373,6 +376,9 @@ impl ExplorerApp {
             }
             if i.consume_key(alt, Key::ArrowUp) {
                 acts.push(Action::Up);
+            }
+            if i.consume_key(alt, Key::P) {
+                self.settings.show_preview = !self.settings.show_preview;
             }
             if i.consume_key(Modifiers::NONE, Key::F5) || i.consume_key(cmd, Key::R) {
                 acts.push(Action::Refresh);
@@ -389,7 +395,9 @@ impl ExplorerApp {
             if i.consume_key(cmd, Key::W) {
                 acts.push(Action::CloseTab(self.active));
             }
-            if i.consume_key(cmd, Key::N) {
+            if i.consume_key(cmd_shift, Key::N) {
+                acts.push(Action::NewFolder);
+            } else if i.consume_key(cmd, Key::N) {
                 acts.push(Action::NewWindow(self.tabs[self.active].loc.clone()));
             }
             if i.consume_key(cmd_shift, Key::Tab) {
@@ -428,7 +436,33 @@ impl ExplorerApp {
 
             // List keys: only when no text box has focus.
             let tab = &mut self.tabs[self.active];
+            // Inside an archive the archive file stands in for the folder.
+            let folder = tab.loc.path().or(tab.loc.archive().map(|(f, _)| f)).map(Path::to_path_buf);
             let n = tab.view.len();
+            for e in &i.events {
+                match e {
+                    egui::Event::Copy => acts.push(Action::Copy),
+                    egui::Event::Cut => acts.push(Action::Cut),
+                    _ => {}
+                }
+            }
+            if paste {
+                if let Some(f) = &folder {
+                    acts.push(Action::Paste(f.clone()));
+                }
+            }
+            if i.consume_key(shift, Key::Delete) {
+                acts.push(Action::Delete { permanent: true });
+            }
+            if i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(cmd, Key::D) {
+                acts.push(Action::Delete { permanent: false });
+            }
+            if i.consume_key(Modifiers::NONE, Key::F2) {
+                acts.push(if tab.selected.len() > 1 { Action::BatchRename } else { Action::StartRename });
+            }
+            if i.consume_key(cmd, Key::Z) {
+                acts.push(Action::Undo);
+            }
             if i.consume_key(Modifiers::NONE, Key::Backspace) {
                 acts.push(Action::Back);
             }
@@ -439,7 +473,7 @@ impl ExplorerApp {
                 acts.push(Action::OpenSelected);
             }
             if i.consume_key(alt, Key::Enter) {
-                let target = tab.selection().first().map(|e| e.path.clone()).or_else(|| tab.loc.path().map(Path::to_path_buf));
+                let target = tab.selection().first().map(|e| e.path.clone()).or(folder.clone());
                 if let Some(p) = target {
                     acts.push(Action::Properties(p));
                 }
@@ -456,7 +490,7 @@ impl ExplorerApp {
             if n > 0 {
                 let grid = !matches!(tab.view_mode, ViewMode::Details);
                 let cols = if grid { tab.grid_cols.max(1) } else { 1 };
-                let page = ((tab.viewport_h / 24.0) as usize).max(1) * cols;
+                let page = ((tab.viewport_h / 26.0) as usize).max(1) * cols;
                 let cur = tab.cursor.unwrap_or(0);
                 let started = tab.cursor.is_some();
                 for m in [Modifiers::NONE, Modifiers::SHIFT, cmd, cmd_shift] {
@@ -511,9 +545,49 @@ impl ExplorerApp {
         });
         self.actions.extend(acts);
     }
+
+    // ----- drag and drop --------------------------------------------------
+
+    fn track_drop(&mut self, ctx: &egui::Context) {
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        self.drop.zones.clear();
+        self.drop.pos = None;
+        if hovering && self.hwnd != 0 {
+            if let Some((x, y)) = eio_shell::dnd::cursor_in_window(self.hwnd) {
+                let ppp = ctx.pixels_per_point();
+                self.drop.pos = Some(Pos2::new(x as f32 / ppp, y as f32 / ppp));
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn handle_dropped(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if dropped.is_empty() {
+            return;
+        }
+        let pos = eio_shell::dnd::cursor_in_window(self.hwnd).map(|(x, y)| {
+            let ppp = ctx.pixels_per_point();
+            Pos2::new(x as f32 / ppp, y as f32 / ppp)
+        });
+        let target = pos
+            .and_then(|p| self.drop.target_at(p).cloned())
+            .or_else(|| self.tab().loc.path().or(self.tab().loc.archive().map(|(f, _)| f)).map(Path::to_path_buf));
+        if let Some(target) = target {
+            self.actions.push(Action::Drop { paths: dropped, target });
+        }
+    }
 }
 
-fn open_terminal(dir: &Path) {
+fn window_handle(cc: &eframe::CreationContext<'_>) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
+    }
+}
+
+pub fn open_terminal(dir: &Path) {
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_CONSOLE: u32 = 0x10;
     let wt = std::process::Command::new("wt.exe").arg("-d").arg(dir).spawn();
@@ -528,21 +602,15 @@ fn open_terminal(dir: &Path) {
 impl eframe::App for ExplorerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.icons.pump(ctx);
-        if let Some(rx) = &self.drives_rx {
-            if let Ok(d) = rx.try_recv() {
-                self.drives = d;
-                self.drives_rx = None;
-            }
-        }
-        for t in &mut self.tabs {
-            t.poll();
-        }
+        self.poll_background(ctx);
+        self.poll_jobs();
         let show_hidden = self.settings.show_hidden;
         if self.tab().dirty {
             self.tab_mut().rebuild_view(show_hidden);
         }
 
         self.handle_keys(ctx);
+        self.track_drop(ctx);
 
         let title = format!("{} - explorer-io", self.tab().title(&self.drives));
         if title != self.title {
@@ -555,9 +623,42 @@ impl eframe::App for ExplorerApp {
         chrome::command_bar(self, ctx);
         chrome::status_bar(self, ctx);
         nav::nav_pane(self, ctx);
+        crate::preview::pane(self, ctx);
         views::content(self, ctx);
+        chrome::toasts(self, ctx);
+        self.archive_windows(ctx);
 
+        if let Some(b) = &mut self.batch {
+            if let Some(changes) = b.show(ctx) {
+                if !changes.is_empty() {
+                    self.actions.push(Action::Rename(changes));
+                }
+            }
+            if !b.open {
+                self.batch = None;
+            }
+        }
+
+        self.handle_dropped(ctx);
         self.apply_actions();
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // The OLE drag loop swallowed the mouse-up; replay it.
+        if std::mem::take(&mut self.release_pointer) {
+            let pos = raw
+                .events
+                .iter()
+                .rev()
+                .find_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None })
+                .unwrap_or(Pos2::ZERO);
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

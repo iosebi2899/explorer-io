@@ -6,6 +6,8 @@ use egui::{
     vec2, Align, Align2, Button, Frame, Id, Key, Layout, Margin, Rounding, Sense, Stroke, TextEdit,
     TextFormat, UiBuilder,
 };
+use std::path::{Path, PathBuf};
+
 use eio_core::{Location, SortKey, ViewMode};
 
 use crate::app::{Action, ExplorerApp};
@@ -85,6 +87,8 @@ pub fn tab_strip(app: &mut ExplorerApp, ctx: &egui::Context) {
                 resp.on_hover_text(match &loc {
                     Location::ThisPc => "This PC".to_string(),
                     Location::Path(p) => p.display().to_string(),
+                    Location::Search { root, query } => format!("\"{query}\" in {}", root.display()),
+                    Location::Archive { file, inner } => format!("{}\\{}", file.display(), inner.replace('/', "\\")),
                 })
                 .context_menu(|ui| {
                     if ui.button("Duplicate tab").clicked() {
@@ -193,7 +197,13 @@ fn address_bar(app: &mut ExplorerApp, ui: &mut egui::Ui, width: f32) {
     // Breadcrumbs: This PC > Local Disk (C:) > Users > ...
     let loc = app.tab().loc.clone();
     let mut crumbs: Vec<(String, Location)> = vec![("This PC".into(), Location::ThisPc)];
-    if let Location::Path(p) = &loc {
+    let real = match &loc {
+        Location::Path(p) => Some(p.clone()),
+        Location::Archive { file, .. } => file.parent().map(Path::to_path_buf),
+        Location::Search { root, .. } => Some(root.clone()),
+        Location::ThisPc => None,
+    };
+    if let Some(p) = &real {
         for (k, (label, path)) in eio_core::path_segments(p).into_iter().enumerate() {
             let label = if k == 0 {
                 app.drive_label(&path).map(str::to_owned).unwrap_or(label)
@@ -203,8 +213,30 @@ fn address_bar(app: &mut ExplorerApp, ui: &mut egui::Ui, width: f32) {
             crumbs.push((label, Location::Path(path)));
         }
     }
+    // Inside an archive: the archive, then its folders.
+    if let Location::Archive { file, inner } = &loc {
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        crumbs.push((name, Location::Archive { file: file.clone(), inner: String::new() }));
+        let mut acc = String::new();
+        for part in inner.split('/').filter(|s| !s.is_empty()) {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(part);
+            crumbs.push((part.to_string(), Location::Archive { file: file.clone(), inner: acc.clone() }));
+        }
+    }
+    if let Location::Search { query, .. } = &loc {
+        crumbs.push((format!("Search results for \"{query}\""), loc.clone()));
+    }
     child.spacing_mut().item_spacing.x = 0.0;
-    child.label(glyph::icon(if loc == Location::ThisPc { glyph::PC } else { glyph::FOLDER }, 14.0).color(theme::TEXT_DIM));
+    let crumb_icon = match &loc {
+        Location::ThisPc => glyph::PC,
+        Location::Archive { .. } => glyph::ARCHIVE,
+        Location::Search { .. } => glyph::SEARCH,
+        Location::Path(_) => glyph::FOLDER,
+    };
+    child.label(glyph::icon(crumb_icon, 14.0).color(theme::TEXT_DIM));
     child.add_space(6.0);
     // Show the last crumbs that fit; long paths lose their head, like Explorer.
     let first = crumbs.len().saturating_sub(((width / 110.0) as usize).max(2));
@@ -212,7 +244,8 @@ fn address_bar(app: &mut ExplorerApp, ui: &mut egui::Ui, width: f32) {
         if child.add(Button::new(label.as_str()).frame(false)).clicked() {
             app.actions.push(Action::Navigate(target.clone()));
         }
-        // Chevron: drop-down of this crumb's children.
+        // Chevron: drop-down of this crumb's children, with a little air on both sides.
+        child.add_space(4.0);
         child.menu_button(glyph::icon(glyph::CHEVRON_RIGHT, 9.0), |ui| {
             ui.set_min_width(220.0);
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
@@ -231,6 +264,15 @@ fn address_bar(app: &mut ExplorerApp, ui: &mut egui::Ui, width: f32) {
                             .map(|(n, p)| (n.clone(), Location::Path(p.clone())))
                             .collect()
                     }
+                    Location::Archive { file, inner } => crate::archive_ui::info(file)
+                        .map(|info| {
+                            info.children(inner)
+                                .filter(|e| e.is_dir)
+                                .map(|e| (e.name().to_string(), Location::Archive { file: file.clone(), inner: e.path.clone() }))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    Location::Search { .. } => Vec::new(),
                 };
                 if children.is_empty() {
                     ui.weak("No subfolders");
@@ -243,6 +285,7 @@ fn address_bar(app: &mut ExplorerApp, ui: &mut egui::Ui, width: f32) {
                 }
             });
         });
+        child.add_space(4.0);
     }
 }
 
@@ -250,20 +293,41 @@ fn search_box(app: &mut ExplorerApp, ui: &mut egui::Ui, width: f32) {
     let title = app.tab().title(&app.drives);
     let id = Id::new("search_box");
     let tab = &mut app.tabs[app.active];
+    // Typing filters this folder instantly; Enter searches all subfolders.
+    let hint = match &tab.loc {
+        Location::Search { query, .. } => format!("Results for \"{query}\" — type to narrow, Enter for a new search"),
+        Location::Path(_) => format!("Search {title} — Enter searches subfolders"),
+        _ => format!("Search {title}"),
+    };
     let resp = ui.add_sized(
         [width, 30.0],
         TextEdit::singleline(&mut tab.filter)
             .id(id)
-            .hint_text(format!("Search {title}"))
+            .hint_text(hint)
             .margin(vec2(8.0, 6.0))
             .vertical_align(Align::Center),
     );
     if resp.changed() {
         tab.dirty = true;
     }
-    if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) && !tab.filter.is_empty() {
-        tab.filter.clear();
-        tab.dirty = true;
+    if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+        if !tab.filter.is_empty() {
+            tab.filter.clear();
+            tab.dirty = true;
+        } else {
+            tab.stop_search();
+        }
+    }
+    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !tab.filter.trim().is_empty() {
+        let root = match &tab.loc {
+            Location::Path(p) => Some(p.clone()),
+            Location::Search { root, .. } => Some(root.clone()),
+            _ => None,
+        };
+        if let Some(root) = root {
+            let query = tab.filter.trim().to_string();
+            app.actions.push(Action::Navigate(Location::Search { root, query }));
+        }
     }
     if app.search_focus {
         app.search_focus = false;
@@ -281,6 +345,69 @@ pub fn command_bar(app: &mut ExplorerApp, ctx: &egui::Context) {
     egui::TopBottomPanel::top("commands").frame(frame).show_separator_line(false).show(ctx, |ui| {
         ui.horizontal(|ui| {
             let (sort, asc, mode) = (app.tab().sort, app.tab().sort_ascending, app.tab().view_mode);
+            let in_folder = app.tab().loc.path().is_some();
+            let has_sel = !app.tab().selected.is_empty();
+            ui.add_enabled_ui(in_folder, |ui| {
+                ui.menu_button(icon_label(glyph::ADD, "New"), |ui| {
+                    if ui.add(Button::new(icon_label(glyph::FOLDER, "Folder")).shortcut_text("Ctrl+Shift+N")).clicked() {
+                        app.actions.push(Action::NewFolder);
+                        ui.close_menu();
+                    }
+                    if ui.add(Button::new(icon_label(glyph::DOCUMENT, "Text document"))).clicked() {
+                        app.actions.push(Action::NewTextFile);
+                        ui.close_menu();
+                    }
+                });
+            });
+            ui.separator();
+            let tool = |ui: &mut egui::Ui, g: &str, tip: &str, enabled: bool| -> bool {
+                ui.add_enabled(enabled, Button::new(glyph::icon(g, 15.0)).frame(false).min_size(vec2(32.0, 28.0)))
+                    .on_hover_text(tip)
+                    .clicked()
+            };
+            if tool(ui, glyph::CUT, "Cut (Ctrl+X)", has_sel) {
+                app.actions.push(Action::Cut);
+            }
+            if tool(ui, glyph::COPY, "Copy (Ctrl+C)", has_sel) {
+                app.actions.push(Action::Copy);
+            }
+            if tool(ui, glyph::PASTE, "Paste (Ctrl+V)", in_folder) {
+                if let Some(p) = app.tab().loc.path() {
+                    app.actions.push(Action::Paste(p.to_path_buf()));
+                }
+            }
+            if tool(ui, glyph::RENAME, "Rename (F2)", has_sel) {
+                app.actions.push(Action::BatchRename);
+            }
+            if tool(ui, glyph::DELETE, "Delete (Del) — Shift+Del deletes permanently", has_sel) {
+                let (_, shift) = eio_shell::dnd::modifier_keys();
+                app.actions.push(Action::Delete { permanent: shift });
+            }
+            let undo_tip = match app.undo.last() {
+                Some(u) => format!("Undo {} (Ctrl+Z)", u.label()),
+                None => "Nothing to undo".into(),
+            };
+            if tool(ui, glyph::UNDO, &undo_tip, !app.undo.is_empty()) {
+                app.actions.push(Action::Undo);
+            }
+            ui.add_enabled_ui(in_folder, |ui| {
+                ui.menu_button("Select", |ui| {
+                    if ui.add(Button::new("Select all").shortcut_text("Ctrl+A")).clicked() {
+                        app.actions.push(Action::SelectAll);
+                        ui.close_menu();
+                    }
+                    if ui.add(Button::new("Select none").shortcut_text("Esc")).clicked() {
+                        app.tabs[app.active].clear_selection();
+                        ui.close_menu();
+                    }
+                    if ui.button("Invert selection").clicked() {
+                        app.actions.push(Action::InvertSelection);
+                        ui.close_menu();
+                    }
+                });
+            });
+            archive_menu(app, ui);
+            ui.separator();
             ui.menu_button(icon_label(glyph::SORT, "Sort"), |ui| {
                 for k in SortKey::ALL {
                     if ui.selectable_label(sort == k, k.label()).clicked() {
@@ -306,8 +433,16 @@ pub fn command_bar(app: &mut ExplorerApp, ctx: &egui::Context) {
             });
             ui.separator();
             let before = (app.settings.show_hidden, app.settings.show_extensions);
-            ui.toggle_value(&mut app.settings.show_hidden, icon_label(glyph::EYE, "Hidden items"));
-            ui.toggle_value(&mut app.settings.show_extensions, "File name extensions");
+            // Display options in one menu, like Explorer's View > Show.
+            ui.menu_button(icon_label(glyph::EYE, "Show"), |ui| {
+                ui.set_min_width(220.0);
+                ui.checkbox(&mut app.settings.show_hidden, "Hidden items");
+                ui.checkbox(&mut app.settings.show_extensions, "File name extensions");
+                ui.add(egui::Checkbox::new(&mut app.settings.show_preview, "Preview pane"))
+                    .on_hover_text("Alt+P");
+            });
+            ui.toggle_value(&mut app.settings.show_preview, glyph::icon(glyph::PREVIEW, 14.0))
+                .on_hover_text("Preview pane (Alt+P)");
             if before.0 != app.settings.show_hidden {
                 for t in &mut app.tabs {
                     t.dirty = true;
@@ -333,6 +468,30 @@ pub fn command_bar(app: &mut ExplorerApp, ctx: &egui::Context) {
 
 // ---------------------------------------------------------------------------
 
+/// Short notices in the bottom-right corner.
+pub fn toasts(app: &mut ExplorerApp, ctx: &egui::Context) {
+    if app.toasts.is_empty() {
+        return;
+    }
+    egui::Area::new(Id::new("toasts"))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -40.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            for t in &app.toasts {
+                Frame::none()
+                    .fill(theme::BG_RAISED)
+                    .stroke(Stroke::new(1.0_f32, if t.error { egui::Color32::from_rgb(0xe8, 0x11, 0x23) } else { theme::BORDER }))
+                    .rounding(8.0)
+                    .inner_margin(Margin::symmetric(14.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.label(&t.text);
+                    });
+                ui.add_space(6.0);
+            }
+        });
+}
+
 pub fn status_bar(app: &mut ExplorerApp, ctx: &egui::Context) {
     let frame = Frame::none().fill(theme::BG_CHROME).inner_margin(Margin::symmetric(12.0, 4.0));
     egui::TopBottomPanel::bottom("status").frame(frame).show_separator_line(false).show(ctx, |ui| {
@@ -341,8 +500,10 @@ pub fn status_bar(app: &mut ExplorerApp, ctx: &egui::Context) {
             let mut parts = Vec::new();
             match tab.loc {
                 Location::ThisPc => parts.push(format!("{} drives", app.drives.len())),
-                Location::Path(_) => {
-                    if tab.loading {
+                Location::Path(_) | Location::Archive { .. } | Location::Search { .. } => {
+                    if tab.searching() {
+                        parts.push(format!("Searching… {} found (Esc in the search box stops)", tab.entries.len()));
+                    } else if tab.loading {
                         parts.push("Loading…".into());
                     } else {
                         let n = tab.view.len();
@@ -379,4 +540,70 @@ pub fn status_bar(app: &mut ExplorerApp, ctx: &egui::Context) {
             });
         });
     });
+}
+
+/// Command-bar "Archive" menu: WinRAR-style commands for the selection.
+fn archive_menu(app: &mut ExplorerApp, ui: &mut egui::Ui) {
+    use crate::archive_ui::ArcAction;
+    use eio_archive::Format;
+    let in_archive = app.tab().loc.archive().map(|(f, i)| (f.to_path_buf(), i.to_string()));
+    let sel = app.tab().selected_paths();
+    let entries: Vec<String> = app.tab().selection().iter().filter_map(|e| e.inner.clone()).collect();
+    let enabled = in_archive.is_some() || !sel.is_empty();
+    let mut picked: Option<ArcAction> = None;
+    let mut add_files: Option<(PathBuf, String)> = None;
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.menu_button(icon_label(glyph::ARCHIVE, "Archive"), |ui| {
+            ui.set_min_width(220.0);
+            let mut item = |ui: &mut egui::Ui, label: &str, a: &dyn Fn() -> ArcAction| {
+                if ui.button(label).clicked() {
+                    picked = Some(a());
+                    ui.close_menu();
+                }
+            };
+            if let Some((file, inner)) = &in_archive {
+                if !entries.is_empty() {
+                    let strip = (!inner.is_empty()).then(|| inner.clone());
+                    item(ui, "Extract selected to…", &|| ArcAction::ExtractDialog { archives: vec![file.clone()], only: Some(entries.clone()), strip: strip.clone() });
+                }
+                item(ui, "Extract all to…", &|| ArcAction::ExtractDialog { archives: vec![file.clone()], only: None, strip: None });
+                item(ui, "Extract here", &|| ArcAction::ExtractHere(vec![file.clone()]));
+                ui.separator();
+                if eio_archive::detect(file).is_some_and(|f| f.can_modify()) && ui.button("Add files…").clicked() {
+                    add_files = Some((file.clone(), inner.clone()));
+                    ui.close_menu();
+                }
+                item(ui, "Test archive", &|| ArcAction::Test(vec![file.clone()]));
+                item(ui, "Archive information", &|| ArcAction::Info(file.clone()));
+                item(ui, "Convert archive…", &|| ArcAction::Convert(file.clone()));
+                return;
+            }
+            let archives: Vec<PathBuf> = sel.iter().filter(|p| p.is_file() && eio_archive::is_archive(p)).cloned().collect();
+            if !archives.is_empty() {
+                if archives.len() == 1 {
+                    item(ui, "Open archive", &|| ArcAction::Browse(archives[0].clone()));
+                }
+                item(ui, "Extract files…", &|| ArcAction::ExtractDialog { archives: archives.clone(), only: None, strip: None });
+                item(ui, "Extract here", &|| ArcAction::ExtractHere(archives.clone()));
+                item(ui, "Extract each to its own folder", &|| ArcAction::ExtractSmart(archives.clone()));
+                item(ui, "Test", &|| ArcAction::Test(archives.clone()));
+                if archives.len() == 1 {
+                    item(ui, "Information", &|| ArcAction::Info(archives[0].clone()));
+                    item(ui, "Convert…", &|| ArcAction::Convert(archives[0].clone()));
+                }
+                ui.separator();
+            }
+            item(ui, "Add to archive…", &|| ArcAction::AddDialog(sel.clone()));
+            item(ui, "Quick ZIP", &|| ArcAction::AddQuick(sel.clone(), Format::Zip));
+            item(ui, "Quick 7z", &|| ArcAction::AddQuick(sel.clone(), Format::SevenZ));
+        });
+    });
+    if let Some((archive, inner)) = add_files {
+        if let Some(sources) = eio_shell::pick_files(app.hwnd, "Add to archive") {
+            picked = Some(ArcAction::AddInto { archive, inner, sources });
+        }
+    }
+    if let Some(a) = picked {
+        app.actions.push(Action::Archive(a));
+    }
 }

@@ -27,7 +27,16 @@ pub const VIEW_DETAILS: &str = "\u{E8FD}";
 pub const VIEW_ICONS: &str = "\u{E80A}";
 pub const SORT: &str = "\u{E8CB}";
 pub const EYE: &str = "\u{E7B3}";
+pub const SEARCH: &str = "\u{E721}";
+pub const PREVIEW: &str = "\u{E8A1}";
 pub const TERMINAL: &str = "\u{E756}";
+pub const CUT: &str = "\u{E8C6}";
+pub const COPY: &str = "\u{E8C8}";
+pub const PASTE: &str = "\u{E77F}";
+pub const RENAME: &str = "\u{E8AC}";
+pub const DELETE: &str = "\u{E74D}";
+pub const UNDO: &str = "\u{E7A7}";
+pub const ARCHIVE: &str = "\u{F012}";
 
 pub fn icon(s: &str, size: f32) -> RichText {
     RichText::new(s).family(FontFamily::Name(ICON_FAMILY.into())).size(size)

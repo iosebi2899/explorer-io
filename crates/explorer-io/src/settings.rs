@@ -18,6 +18,9 @@ pub struct Settings {
     pub restore_session: bool,
     pub session_tabs: Vec<Location>,
     pub session_active: usize,
+    /// Preview pane on the right (Alt+P) and its width.
+    pub show_preview: bool,
+    pub preview_width: f32,
 }
 
 impl Default for Settings {
@@ -32,6 +35,8 @@ impl Default for Settings {
             restore_session: true,
             session_tabs: Vec::new(),
             session_active: 0,
+            show_preview: false,
+            preview_width: 340.0,
         }
     }
 }

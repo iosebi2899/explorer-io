@@ -1,0 +1,40 @@
+[package]
+name = "eio-archive"
+description = "Archive support for explorer-io: zip, 7z, rar (read-only), tar family and single-stream codecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = "2.0.21"
+# ZIP: read + write, AES-256, deflate/deflate64/bzip2/zstd/lzma/xz/ppmd. Zopfli is left out on purpose (very slow).
+zip = { version = "9.9.0", default-features = false, features = [
+    "aes-crypto",
+    "bzip2",
+    "deflate-flate2-zlib-rs",
+    "deflate64",
+    "lzma",
+    "xz",
+    "ppmd",
+    "zstd",
+] }
+# 7z: read + write, AES-256 (content + header encryption), LZMA/LZMA2/BZIP2/PPMD/DEFLATE/ZSTD.
+sevenz-rust2 = { version = "0.28.0", default-features = false, features = [
+    "aes256",
+    "bzip2",
+    "compress",
+    "ppmd",
+    "util",
+    "deflate",
+    "zstd",
+] }
+# RAR: extraction only (bundled UnRAR source, compiled with MSVC).
+unrar = "0.5.8"
+tar = "0.4.46"
+flate2 = "1.1.11"
+bzip2 = "0.6.1"
+liblzma = { version = "0.4.9", features = ["static"] }
+zstd = "0.14.5"
+
+[dev-dependencies]
+tempfile = "3.27.0"
